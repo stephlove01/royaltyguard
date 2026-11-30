@@ -63,6 +63,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 interface HarnessOptions {
   dispute?: DisputeRecord | null
+  disputeAfterFailure?: DisputeRecord | null
   reserveResult?: boolean
   markSentResult?: DisputeRecord | null
   respond?: () => Promise<Response>
@@ -79,14 +80,20 @@ function harness(options: HarnessOptions = {}): {
   logs: DisputeSendLogEntry[]
 } {
   const calls = { reserve: 0, release: 0, markUncertain: 0, markSent: 0 }
+  let disputeLookups = 0
   let capturedBody: unknown = null
   let capturedUrl: string | null = null
   let capturedInit: RequestInit | undefined
   const logs: DisputeSendLogEntry[] = []
 
   const deps: DisputeSendDependencies = {
-    getDispute: async () =>
-      options.dispute === undefined ? disputeRecord() : options.dispute,
+    getDispute: async () => {
+      disputeLookups += 1
+      if (disputeLookups > 1 && options.disputeAfterFailure !== undefined) {
+        return options.disputeAfterFailure
+      }
+      return options.dispute === undefined ? disputeRecord() : options.dispute
+    },
     reserve: async () => {
       calls.reserve += 1
       return options.reserveResult ?? true
@@ -212,6 +219,18 @@ test('does not retry a draft with a recorded previous send attempt', async () =>
   assert.equal(request().url, null)
 })
 
+test('allows an explicit retry after a confirmed pre-send failure', async () => {
+  const { deps, calls } = harness({
+    dispute: disputeRecord({ status: 'send_failed', sendAttemptedAt: null }),
+  })
+
+  const outcome = await sendDisputeAutomatically(deps, 7, 1)
+
+  assert.equal(outcome.kind, 'sent')
+  assert.equal(calls.reserve, 1)
+  assert.equal(calls.markSent, 1)
+})
+
 test('returns not_draft when reservation loses the race', async () => {
   const { deps, calls } = harness({ reserveResult: false })
   const outcome = await sendDisputeAutomatically(deps, 7, 1)
@@ -286,6 +305,44 @@ test('locks the dispute when the n8n request times out or fails before a receipt
   })
 })
 
+test('returns sent when a receipt callback persisted the Gmail receipt before the request timed out', async () => {
+  const receipt = sendReceipt()
+  const { deps, calls } = harness({
+    respond: async () => {
+      throw new DOMException('The operation timed out', 'TimeoutError')
+    },
+    disputeAfterFailure: disputeRecord({
+      status: 'sent',
+      providerMessageId: 'message-1',
+      sendReceipt: receipt,
+    }),
+  })
+
+  const outcome = await sendDisputeAutomatically(deps, 7, 1)
+
+  assert.equal(outcome.kind, 'sent')
+  assert.equal(calls.markUncertain, 1)
+  assert.equal(calls.markSent, 0)
+})
+
+test('returns sent when a delayed callback persists the receipt before an upstream error is handled', async () => {
+  const receipt = sendReceipt()
+  const { deps, calls } = harness({
+    respond: async () => jsonResponse({ error: 'workflow response failed' }, 502),
+    disputeAfterFailure: disputeRecord({
+      status: 'sent',
+      providerMessageId: 'message-1',
+      sendReceipt: receipt,
+    }),
+  })
+
+  const outcome = await sendDisputeAutomatically(deps, 7, 1)
+
+  assert.equal(outcome.kind, 'sent')
+  assert.equal(calls.markUncertain, 1)
+  assert.equal(calls.markSent, 0)
+})
+
 test('locks the dispute when n8n succeeds without a Gmail message ID', async () => {
   const { deps, calls } = harness({
     respond: async () => jsonResponse(sendReceipt({ messageId: null })),
@@ -296,6 +353,18 @@ test('locks the dispute when n8n succeeds without a Gmail message ID', async () 
   assert.equal(calls.markUncertain, 1)
   assert.equal(calls.release, 0)
   assert.equal(calls.markSent, 0)
+})
+
+test('locks the dispute when a successful response has no readable JSON receipt', async () => {
+  const { deps, calls } = harness({
+    respond: async () => new Response('', { status: 200 }),
+  })
+  const outcome = await sendDisputeAutomatically(deps, 7, 1)
+
+  assert.equal(outcome.kind, 'send_uncertain')
+  assert.equal(calls.markUncertain, 1)
+  assert.equal(calls.markSent, 0)
+  assert.equal(calls.release, 0)
 })
 
 test('does not mark sent for an uncertain or mismatched n8n receipt', async (t) => {
@@ -336,15 +405,36 @@ test('locks the dispute when Gmail returns a server error without a delivery rec
   assert.equal(calls.markSent, 0)
 })
 
-test('releases the draft when the send receipt reports failure', async () => {
+test('releases the draft only when the workflow confirms Gmail did not accept the message', async () => {
   const { deps, calls } = harness({
-    respond: async () => jsonResponse({ success: false, error: 'invalid dispute payload' }, 400),
+    respond: async () =>
+      jsonResponse({
+        success: false,
+        provider: 'gmail',
+        deliveryStatus: 'send_failed',
+        safeToRetry: true,
+        disputeId: 7,
+        idempotencyKey: 'dispute-7',
+        messageId: null,
+      }, 400),
   })
   const outcome = await sendDisputeAutomatically(deps, 7, 1)
 
   assert.equal(outcome.kind, 'send_failed')
   assert.equal(calls.release, 1)
   assert.equal(calls.markSent, 0)
+})
+
+test('keeps an unstructured client error uncertain because it does not prove Gmail was not sent', async () => {
+  const { deps, calls } = harness({
+    respond: async () => jsonResponse({ success: false, error: 'bad request' }, 400),
+  })
+
+  const outcome = await sendDisputeAutomatically(deps, 7, 1)
+
+  assert.equal(outcome.kind, 'send_uncertain')
+  assert.equal(calls.release, 0)
+  assert.equal(calls.markUncertain, 1)
 })
 
 test('a repeated send is rejected once the dispute is already sent', async () => {

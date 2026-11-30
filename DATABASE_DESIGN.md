@@ -49,6 +49,21 @@ User
 | created_at | DATETIME | Required |
 | updated_at | DATETIME | Required |
 
+### artist_statement_folders
+
+Maps each configured Google Drive statement folder to one existing artist.
+Folder IDs are unique; one artist may have multiple statement folders.
+
+| Column | Type | Notes |
+|---|---|---|
+| folder_id | VARCHAR(255) | Google Drive folder ID; PK |
+| artist_id | BIGINT | FK → artists |
+| created_at | DATETIME | Mapping creation time |
+
+Migration `014_create_artist_statement_folders.sql` creates this table.
+n8n submits the file's actual `parentFolderId`; the backend never accepts an
+artist ID from the workflow and never creates an artist from a folder.
+
 ### statements
 
 | Column | Type | Notes |

@@ -135,7 +135,7 @@ type StatementResponse = ApiEnvelope<{ statement: StatementOverview }>
 type AuditResponse = ApiEnvelope<AuditDetail>
 type DiscrepancyResponse = ApiEnvelope<{ discrepancy: DiscrepancyRecord }>
 type DisputesResponse = PaginatedResponse<DisputeRecord>
-type DisputeResponse = ApiEnvelope<{ dispute: DisputeRecord }>
+type DisputeResponse = ApiEnvelope<{ dispute: DisputeRecord; delivery?: string }>
 
 export async function login(
   email: string,
@@ -374,5 +374,22 @@ export async function getDispute(
     `/disputes/${disputeId}`,
   )
 
+  return response.data.dispute
+}
+
+export async function confirmDisputeDelivery(
+  disputeId: number,
+  input: { messageId: string; threadId?: string },
+): Promise<DisputeRecord> {
+  const response = await apiPost<DisputeResponse>(
+    `/disputes/${disputeId}/confirm-delivery`,
+    input,
+  )
+
+  return response.data.dispute
+}
+
+export async function sendDispute(disputeId: number): Promise<DisputeRecord> {
+  const response = await apiPost<DisputeResponse>(`/disputes/${disputeId}/send`, {})
   return response.data.dispute
 }

@@ -1,10 +1,12 @@
 # RoyaltyGuard n8n Workflow
 
-This document describes the user-provided 18-node workflow JSON export. Its
-node names and connections are the source of truth here; this README does not
-describe the other workflow JSON files in this directory.
+This document covers the statement-processing workflow and the dedicated
+dispute-delivery export. `royaltyguard-statement-processing.json` contains the
+Drive audit path and a legacy combined dispute/escalation path.
+`royaltyguard-dispute-send.json` is the export to import for the current
+backend dispute-delivery integration.
 
-The export contains two independent entry paths that meet only at
+The legacy combined export contains two independent entry paths that meet only at
 **Final Audit Summary**:
 
 1. A Google Drive CSV audit path.
@@ -71,8 +73,8 @@ model; it is not a sequential step in the main path.
      normalized value with the corresponding source row. It stops if required
      values are missing or AI output differs from the CSV.
    - Adds source metadata including the Drive file ID, filename, MIME type,
-     link, and available timestamps. It does not look up the Drive parent
-     folder.
+     parent folder ID, link, and available timestamps. The parent folder is
+     fetched from Google Drive file metadata, not inferred from the filename.
 
 Because this validation node runs after **Extract From File** and
 **AI Agent - Normalize**, unsupported inputs may fail in those earlier nodes
@@ -106,44 +108,50 @@ The backend endpoints are authenticated with the shared webhook secret. The
 backend remains responsible for storage and persistence; the n8n Code node is
 the primary deterministic calculation path for this workflow.
 
-## Separate dispute email and escalation path
+## Dedicated dispute email path
 
 This path is not automatically started by the Drive audit branch. It begins
-when the backend calls the authenticated n8n webhook:
+when the backend calls the n8n webhook:
 
 ```text
-Webhook - Approved Dispute Send
--> Gmail - Dispute
--> Respond - Send Receipt
--> Wait - 1 Minute
--> Gmail - Escalation
--> Final Audit Summary
+Webhook - Automatic Dispute Send
+-> Validate Automatic Dispute
+-> Already Sent?
+   true  -> Respond - Idempotent Replay
+   false -> Gmail - Send Automatic Dispute
+              success -> Build Send Receipt
+                       -> Gmail Message ID Present?
+                          true  -> Persist Gmail Receipt to Backend
+                                  -> Respond - Dispute Sent
+                          false -> Respond - Uncertain Gmail Receipt
+              error   -> Classify Gmail Failure
+                       -> Respond - Gmail Failure
 ```
 
-- **Webhook - Approved Dispute Send** accepts `POST
-  /webhook/royaltyguard-multiplatform-approved-send` using the configured
-  Header Auth credential.
-- **Gmail - Dispute** sends the `recipient`, `subject`, and `body` from the
-  incoming `body.dispute` payload.
-- **Respond - Send Receipt** returns a JSON receipt with the dispute and
-  idempotency identifiers, Gmail message/thread IDs when present, and send
-  time. The response is sent before the downstream wait and escalation.
-- **Wait - 1 Minute** is configured with `amount: 30` and no explicit unit in
-  the supplied JSON. Verify/set the intended delay in the imported workflow.
-- **Gmail - Escalation** sends a separate escalation email after the wait.
-  There is **no automated reply detection and no approval gate**: the workflow
-  does not inspect the Gmail thread and the escalation send follows the wait
-  directly.
-- The escalation node has a fixed recipient in the export. Its value is
-  intentionally not reproduced here. Set an approved, controlled recipient
-  in n8n before using this path. `ROYALTYGUARD_ESCALATION_APPROVER_EMAIL` is
-  read by **Final Audit Summary** for a summary field; it does not configure
-  the recipient used by **Gmail - Escalation**.
+- **Webhook - Automatic Dispute Send** accepts `POST
+  /webhook/royaltyguard-multiplatform-approved-send`. `Validate Automatic
+  Dispute` checks `X-N8N-Webhook-Secret`, the saved dispute payload and
+  eligibility facts supplied by the backend, and the stable `dispute-<id>`
+  idempotency key. The backend enforces authentication and dispute ownership
+  before calling this webhook.
+- **Gmail - Send Automatic Dispute** sends the recipient, subject, and body.
+  Gmail retries are disabled. The workflow retains Gmail's returned message
+  and thread IDs in its receipt.
+- **Persist Gmail Receipt to Backend** posts the receipt to
+  `/api/webhooks/n8n/dispute-send-receipt` with the shared webhook secret
+- It runs only when a non-empty Gmail message ID exists. It retries only this
+  idempotent persistence request, not Gmail delivery, and must complete before
+  the successful webhook response.
+- The replay branch returns its saved receipt and never enters Gmail. A
+  missing message ID or ambiguous Gmail failure returns an uncertain outcome;
+  only an allowlisted definitive Gmail client rejection is marked safe to
+  retry. RoyaltyGuard never automatically retries an uncertain send.
 
-The webhook branch uses the dispute payload as provided; there is no separate
-validation node in this export. The intended caller is the backend's eligible
-dispute-send path, which must be configured to use the same webhook path and
-Header Auth secret.
+The legacy combined workflow's escalation path is separate from the dedicated
+delivery integration. It waits and sends an escalation email without
+automated reply detection or an approval gate; configure its fixed recipient
+and delay deliberately before enabling that legacy path. It is not part of
+`royaltyguard-dispute-send.json`.
 
 ## Configuration and credentials
 
@@ -152,26 +160,29 @@ secrets in this README or in workflow expressions as literal values.
 
 | Setting | Used for |
 |---|---|
-| `ROYALTYGUARD_BACKEND_URL` | Backend origin; defaults to `http://localhost:5000`. |
-| `N8N_WEBHOOK_SECRET` | Shared secret sent as `X-N8N-Webhook-Secret` to the backend statement, rate, and audit endpoints. |
+| `ROYALTYGUARD_BACKEND_URL` | Backend origin reachable from n8n. Set explicitly when n8n runs in Docker or on another host; `localhost` then refers to the n8n runtime, not the backend. |
+| `N8N_WEBHOOK_SECRET` | Shared secret sent as `X-N8N-Webhook-Secret` to backend statement, rate, audit, and dispute-receipt endpoints. |
 | `ROYALTYGUARD_RATE_API_URL` | Optional full rate endpoint URL; defaults to the backend `/api/webhooks/n8n/royalty-rate` endpoint. |
 | `ROYALTYGUARD_DISCREPANCY_THRESHOLD` | Audit threshold; defaults to `0.00`. |
 | `ROYALTYGUARD_PLATFORM` | Fallback platform when Drive metadata and filename do not supply one. |
 | `ROYALTYGUARD_STATEMENT_PERIOD` | Fallback statement period when Drive metadata and filename do not supply one. |
-| `N8N_STATEMENT_ARTIST_ID` | Backend `.env` setting that selects the artist for statement intake. This export does not implement folder-based artist identification. |
+| `N8N_STATEMENT_ARTIST_ID` | Optional legacy backend fallback used only when `sourceMetadata.parentFolderId` is absent. |
 | `N8N_BASE_URL` | Backend `.env` setting for the n8n origin used by backend dispute delivery. |
 | `N8N_DISPUTE_WEBHOOK_PATH` | Backend `.env` setting; use `/webhook/royaltyguard-multiplatform-approved-send` for this export. |
-| `N8N_WEBHOOK_HEADER_NAME` | Backend `.env` setting for the Header Auth header name configured on the n8n webhook. |
+| `N8N_WEBHOOK_HEADER_NAME` | Backend `.env` setting; use `X-N8N-Webhook-Secret`, which the exported workflow validates. |
 
-Select or create these n8n credentials after import:
+Select the existing Gmail credential for **Gmail - Send Automatic Dispute**
+after importing `royaltyguard-dispute-send.json`. For the separate statement
+workflow, select or create:
 
 - **Google Drive account** (`Google Drive OAuth2 API`) for the trigger and
   download nodes.
 - **Google Gemini(PaLM) Api account** for **Gemini Chat Model**.
-- **RoyaltyGuard Webhook Secret** (Header Auth) for
-  **Webhook - Approved Dispute Send**. Its configured header and secret must
-  match the backend `N8N_WEBHOOK_HEADER_NAME` and `N8N_WEBHOOK_SECRET`.
-- **Gmail account** (`Gmail OAuth2`) for both Gmail nodes.
+- `N8N_WEBHOOK_SECRET` in the n8n runtime environment. It must match the
+  backend secret and is sent to the callback endpoint as
+  `X-N8N-Webhook-Secret`.
+- **Gmail account** (`Gmail OAuth2`) for the Gmail nodes in the applicable
+  workflow.
 
 The JSON contains credential references and file selections, not reusable
 credentials. Re-select credentials in the target n8n instance; never copy
@@ -179,10 +190,14 @@ credential IDs or secret values into source control.
 
 ## Limitations and remaining setup
 
-- The trigger watches a specifically selected Drive file, not a folder. The
-  download node has its own file selection; align it with the intended input.
-- Artist association is still controlled by backend `N8N_STATEMENT_ARTIST_ID`.
-  The workflow does not fetch a parent-folder ID or map folders to artists.
+- Configure the Google Drive trigger to watch each artist's actual statement
+  folder (one watcher/workflow instance per folder when needed). The workflow
+  fetches the source file's parent folder ID and submits it as
+  `sourceMetadata.parentFolderId`.
+- Apply migration `014_create_artist_statement_folders.sql` and map each
+  existing artist's folder ID in `artist_statement_folders`. A folder without
+  a mapping fails closed; the legacy artist ID is used only when no folder ID
+  was supplied.
 - PDF files and non-empty rate tiers stop for manual review.
 - Only the potential-discrepancy branch calls the audit-results endpoint.
 - The dispute path sends an escalation email after its wait without checking
@@ -193,5 +208,10 @@ credential IDs or secret values into source control.
 - Confirm that the target database has the existing migrations required by
   statement source metadata and idempotency. Importing the workflow does not
   apply database migrations.
+- Import `royaltyguard-dispute-send.json`, re-select the configured **Gmail
+  account** credential, set `ROYALTYGUARD_BACKEND_URL` to an address reachable
+  from n8n, set matching `N8N_WEBHOOK_SECRET` values on both runtimes, and
+  activate this workflow. The export is intentionally inactive and does not
+  modify a live n8n instance.
 - The supplied JSON does not specify a workflow activation state. Confirm the
   desired activation state in n8n after setup.

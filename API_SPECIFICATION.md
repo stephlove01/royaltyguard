@@ -194,32 +194,59 @@ Saving a valid generated dispute automatically triggers the n8n/Gmail delivery
 workflow. The backend sends the saved record to
 `N8N_BASE_URL + N8N_DISPUTE_WEBHOOK_PATH`, using the header named by
 `N8N_WEBHOOK_HEADER_NAME` and the server-only `N8N_WEBHOOK_SECRET`. A dispute
-is marked `sent` only when n8n returns `success: true`, `provider: "gmail"`, a
-non-empty message ID, and matching `disputeId` and `idempotencyKey`. The active
-workflow's `Respond - Send Receipt` does not include `deliveryStatus`; the
-backend accepts that field when present only if it is `"sent"`. The backend
+is marked `sent` only after a Gmail receipt with a non-empty message ID and
+matching `disputeId` and `idempotencyKey` is persisted. n8n writes the receipt
+to `POST /api/webhooks/n8n/dispute-send-receipt` using
+`X-N8N-Webhook-Secret` before responding to the original request. The
+backend also accepts the same receipt in the synchronous response; both paths
+are idempotent. The backend
 uses the production `/webhook/` route (a bare webhook slug is normalized to
 that route) and the
 `X-N8N-Webhook-Secret` header expected by the active workflow; it rejects a
 test route or mismatched header configuration before making the request.
 Delivery diagnostics log the dispute ID, destination host/path, HTTP status,
 elapsed time, and safe error category only—not credentials, recipient, subject,
-or message content. Definitive pre-send client errors become `send_failed`;
-a timeout, upstream server error, or response without a valid receipt/message
-ID sets `send_uncertain` and permanently blocks automatic resend. The backend
-also refuses to reserve a draft with an existing `send_attempted_at` value,
-even if its status is still `draft`, preventing a stale or interrupted attempt
-from being sent again. The backend reserves each saved dispute atomically, and
-n8n stores its receipt by `idempotencyKey: "dispute-<id>"`. The Gmail node must
-not retry on failure.
+or message content. Only a structured failure from the n8n Gmail error path
+that confirms an allowlisted definitive Gmail client rejection becomes
+`send_failed`; an unstructured client error is not proof that Gmail did not
+send. A safely failed attempt clears `send_attempted_at`, allowing a later
+explicit user retry after the underlying issue is corrected. A timeout,
+upstream server error, or response without a valid receipt/message ID sets
+`send_uncertain` and blocks resend. The backend also refuses to reserve any
+draft with a recorded `send_attempted_at`, preventing a stale or interrupted
+attempt from being sent again. The backend reserves each saved dispute
+atomically, and n8n stores its receipt by `idempotencyKey: "dispute-<id>"`.
+Receipt callbacks retry only the backend persistence request, never Gmail.
+The Gmail node must not retry on failure.
 
 ### POST /api/disputes/:id/send
 
-Requires JWT authentication. This endpoint remains available for authenticated
-operational recovery; normal delivery is triggered automatically when a dispute
-is created and it does not require an approval body.
+Requires JWT authentication. Normal delivery is triggered automatically when a
+dispute is created. This endpoint is also available for an explicit first send
+of an unsent draft or retry after a confirmed pre-send `send_failed` outcome.
+It refuses uncertain or previously attempted deliveries.
+
+### POST /api/disputes/:id/confirm-delivery
+
+Requires JWT authentication. This operational recovery endpoint is available
+only when the dispute is `send_uncertain` and has a recorded send attempt. The
+authenticated owner must check Gmail Sent or the n8n execution and provide the
+original Gmail `messageId`; `threadId` is optional. It records a
+`manual_gmail_review` recovery record, marks the dispute `sent`, and never
+sends or retries an email. If delivery cannot be verified, leave the dispute
+locked.
 
 ## 8. Webhooks / n8n
+
+### POST /api/webhooks/n8n/dispute-send-receipt
+
+Requires the `X-N8N-Webhook-Secret` header matching `N8N_WEBHOOK_SECRET`.
+n8n calls this after Gmail returns a successful message ID and before sending
+the synchronous webhook response. The body is the Gmail receipt, including
+`success: true`, `provider: "gmail"`, `deliveryStatus: "sent"`,
+`disputeId`, `idempotencyKey`, and `messageId` (with optional `threadId` and
+`sentAt`). The endpoint only records a receipt for a dispute with an active
+`sending` or `send_uncertain` attempt; repeating the same receipt is safe.
 
 ### POST /api/webhooks/n8n/statement-uploaded
 
@@ -297,9 +324,12 @@ unsupported tier returns `422` with `TIER_RATE_NOT_SUPPORTED`.
 
 Receives one extracted CSV statement with canonical royalty rows. Requires the
 `X-N8N-Webhook-Secret` header. The backend normalizes and validates every row,
-then creates the statement and royalty rows in one transaction. Access is
-restricted to the artist configured by `N8N_STATEMENT_ARTIST_ID`; callers
-cannot choose another artist in the request.
+then creates the statement and royalty rows in one transaction. The backend
+uses `sourceMetadata.parentFolderId` to look up an existing folder-to-artist
+association in `artist_statement_folders`; callers cannot supply an artist ID.
+If `parentFolderId` is absent, `N8N_STATEMENT_ARTIST_ID` remains available for
+backward-compatible single-artist workflows. A supplied but unmapped folder
+never falls back to that setting.
 
 Body:
 
@@ -320,6 +350,7 @@ Body:
     "sourceFileId": "google-drive-file-id",
     "fileName": "statement.csv",
     "mimeType": "text/csv",
+    "parentFolderId": "google-drive-parent-folder-id",
     "sourceLocation": "https://drive.google.com/open?id=google-drive-file-id",
     "createdTime": "2026-01-01T00:00:00.000Z",
     "modifiedTime": "2026-01-01T00:00:00.000Z"
@@ -329,16 +360,20 @@ Body:
 
 Successful response (`201`) returns `data.statementId` and the persisted
 `data.sourceMetadata`. Missing artist configuration returns `503`; malformed
-rows return `400`. If `sourceMetadata.sourceFileId` has already been ingested,
+rows return `400`. An unmapped `parentFolderId` returns `422` with
+`N8N_ARTIST_FOLDER_NOT_MAPPED`; add the folder ID to
+`artist_statement_folders` for the intended existing artist. A stale
+`N8N_STATEMENT_ARTIST_ID` returns `N8N_ARTIST_NOT_FOUND`. If
+`sourceMetadata.sourceFileId` has already been ingested,
 the endpoint returns `200` with the existing `statementId` and
 `idempotentReplay: true`; it does not insert duplicate statement/royalty rows.
 
 ### POST /api/webhooks/n8n/statements/:id/run-audit
 
 Requires the `X-N8N-Webhook-Secret` header and a statement belonging to the
-configured `N8N_STATEMENT_ARTIST_ID`. It delegates to the same deterministic
-audit service as `POST /api/statements/:id/run-audit` and returns the same
-audit/discrepancy response shape. This compatibility endpoint remains
+artist associated with that persisted statement. It delegates to the same
+deterministic audit service as `POST /api/statements/:id/run-audit` and returns
+the same audit/discrepancy response shape. This compatibility endpoint remains
 available but must not be called by the primary n8n audit workflow.
 
 ### POST /api/webhooks/n8n/audit-results

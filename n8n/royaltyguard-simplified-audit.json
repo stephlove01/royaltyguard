@@ -1,0 +1,132 @@
+{
+  "name": "RoyaltyGuard - Simplified CSV Audit (Authenticated Draft Handoff)",
+  "nodes": [
+    {
+      "parameters": {"pollTimes":{"item":[{"mode":"everyMinute"}]},"triggerOn":"specificFolder","event":"fileCreated","folderToWatch":{"__rl":true,"value":"={{$env.ROYALTYGUARD_STATEMENTS_FOLDER_ID}}","mode":"id"}},
+      "id": "rg-simple-drive", "name": "Google Drive Trigger", "type": "n8n-nodes-base.googleDriveTrigger", "typeVersion": 1, "position": [-1320, 0],
+      "credentials": {"googleDriveOAuth2Api":{"name":"Google Drive OAuth2 API"}}
+    },
+    {
+      "parameters": {"resource":"file","operation":"download","fileId":{"__rl":true,"value":"={{$json.id}}","mode":"id"},"options":{"binaryPropertyName":"data"}},
+      "id": "rg-simple-download", "name": "Download File", "type": "n8n-nodes-base.googleDrive", "typeVersion": 3, "position": [-1100, 0],
+      "credentials": {"googleDriveOAuth2Api":{"name":"Google Drive OAuth2 API"}}
+    },
+    {
+      "parameters": {"operation":"csv","binaryPropertyName":"data","options":{"delimiter":",","enableBOM":true,"headerRow":true,"relaxQuotes":false,"skipRecordsWithErrors":{"value":{"enabled":false}}}},
+      "id": "rg-simple-extract", "name": "Extract From File", "type": "n8n-nodes-base.extractFromFile", "typeVersion": 1.1, "position": [-880, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "text": "={{JSON.stringify($json)}}", "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"properties\": {\n    \"rows\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"properties\": {\n          \"trackName\": {\"type\":\"string\"},\n          \"plays\": {\"type\":\"integer\",\"minimum\":0},\n          \"territory\": {\"type\":\"string\"},\n          \"tier\": {\"type\":[\"string\",\"null\"]},\n          \"actualPayout\": {\"type\":\"string\"}\n        },\n        \"required\": [\"trackName\",\"plays\",\"territory\",\"actualPayout\"]\n      }\n    }\n  },\n  \"required\": [\"rows\"]\n}",
+        "options": {"systemPromptTemplate":"Map exactly one CSV source row into the schema. Copy only source values for trackName, plays, territory, optional tier, and actualPayout. Recognize track/track_name/title, plays/streams/units, territory/country, and actual_payout/payout aliases. Do not infer missing values. Do not calculate or return rates, expected payouts, differences, shortfalls, or discrepancy status."}
+      },
+      "id": "rg-simple-normalize-ai", "name": "AI Agent - Normalize Statement", "type": "@n8n/n8n-nodes-langchain.informationExtractor", "typeVersion": 1.2, "position": [-640, 0]
+    },
+    {
+      "parameters": {"modelName":"models/gemini-3-flash-preview","options":{}},
+      "id": "rg-simple-gemini", "name": "Gemini Chat Model", "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini", "typeVersion": 1.1, "position": [-640, 220],
+      "credentials": {"googlePalmApi":{"name":"Google Gemini(PaLM) Api account"}}
+    },
+    {
+      "parameters": {"mode":"runOnceForAllItems","language":"javaScript","jsCode":"const drive=$('Google Drive Trigger').first().json||{}, name=String(drive.name||''), mime=String(drive.mimeType||'').toLowerCase(), props=drive.appProperties||{};\nif (name.toLowerCase().endsWith('.pdf')||mime==='application/pdf') throw new Error('Manual review required: PDF extraction is not part of this simplified CSV workflow');\nif (!name.toLowerCase().endsWith('.csv')&&!['text/csv','application/csv'].includes(mime)) throw new Error('Manual review required: only CSV statements are supported by this simplified workflow');\nconst platform=String(props.platform||$env.ROYALTYGUARD_PLATFORM||([[/spotify/i,'Spotify'],[/apple(?: music)?/i,'Apple Music'],[/youtube(?: music)?/i,'YouTube Music'],[/amazon(?: music)?/i,'Amazon Music'],[/audiomack/i,'Audiomack']].find(x=>x[0].test(name))||[])[1]||'').trim();\nconst period=String(props.statementPeriod||$env.ROYALTYGUARD_STATEMENT_PERIOD||name.match(/\\b20\\d{2}(?:-Q[1-4]|-(?:0[1-9]|1[0-2])(?:-\\d{2})?)?\\b/i)?.[0]||'').toUpperCase();\nif (!platform||!period) throw new Error('Manual review required: platform and statementPeriod are required');\nconst ai=$input.all(), source=$('Extract From File').all(); if(!ai.length||ai.length!==source.length) throw new Error('AI output count does not match CSV row count');\nconst value=(row,keys,label)=>{for(const key of keys){const v=row[key];if(v!==undefined&&v!==null&&String(v).trim()!=='')return String(v).trim()}throw new Error('CSV row is missing '+label)};\nconst rows=ai.map((item,index)=>{const output=item.json.output, src=source[index].json||{};if(!output||Object.keys(output).some(k=>k!=='rows')||!Array.isArray(output.rows)||output.rows.length!==1)throw new Error('AI normalization output is invalid for CSV row '+(index+1));const r=output.rows[0]||{}, track=value(src,['trackName','track_name','track','title'],'trackName'), units=value(src,['eligibleUnits','eligible_units','plays','streams','units'],'eligibleUnits'), territory=value(src,['territory','country','countryCode'],'territory').toUpperCase(), payout=value(src,['actualPayout','actual_payout','payout','royalty'],'actualPayout'), tier=src.tier??src.rateTier??null;if(!/^\\d+$/.test(units)||!/^(?:0|[1-9]\\d*)(?:\\.\\d{1,2})?$/.test(payout))throw new Error('CSV numeric value is invalid for row '+(index+1));if(typeof r.trackName!=='string'||r.trackName.trim()!==track||!Number.isSafeInteger(r.plays)||BigInt(r.plays)!==BigInt(units)||typeof r.territory!=='string'||r.territory.trim().toUpperCase()!==territory||String(r.actualPayout||'')!==payout||(r.tier!=null&&String(r.tier).trim()!==String(tier||'').trim()))throw new Error('AI output differs from CSV source for row '+(index+1));if(tier!=null&&String(tier).trim()!=='')throw new Error('Manual review required: the configured rate endpoint has no tier-specific rates');return {trackName:track,eligibleUnits:units,territory,tier:null,actualPayout:payout}});\nreturn [{json:{platform,statementPeriod:period,rows,sourceMetadata:{parentFolderId:String($('Resolve Google Drive Parent Folder').first().json.parentFolderId),sourceFileId:String(drive.id||''),fileName:name,mimeType:mime||'text/csv',sourceLocation:String(drive.webViewLink||('https://drive.google.com/open?id='+drive.id)),createdTime:drive.createdTime||undefined,modifiedTime:drive.modifiedTime||undefined}}}];"},
+      "id": "rg-simple-normalize", "name": "Normalize Royalty Data", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [-360, 0]
+    },
+    {
+      "parameters": {"method":"POST","url":"={{($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/statements'}}","sendHeaders":true,"headerParameters":{"parameters":[{"name":"X-N8N-Webhook-Secret","value":"={{$env.N8N_WEBHOOK_SECRET}}"},{"name":"Content-Type","value":"application/json"}]},"sendBody":true,"specifyBody":"json","jsonBody":"={{JSON.stringify({platform:$json.platform,statementPeriod:$json.statementPeriod,rows:$json.rows,sourceMetadata:$json.sourceMetadata})}}","options":{"timeout":30000}},
+      "id": "rg-simple-statement", "name": "HTTP Request - Create Statement", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [-120, 0], "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {"mode":"runOnceForAllItems","language":"javaScript","jsCode":"const submitted=$input.all(), statements=$('Normalize Royalty Data').all();if(submitted.length!==statements.length)throw new Error('Statement acknowledgement count does not match input');const result=[];for(let i=0;i<submitted.length;i++){const statement=statements[i].json,id=submitted[i].json.data?.statementId;if(!Number.isSafeInteger(Number(id))||Number(id)<1)throw new Error('Backend did not return a valid statementId');for(const row of statement.rows)result.push({json:{statementId:Number(id),platform:statement.platform,statementPeriod:statement.statementPeriod,sourceMetadata:statement.sourceMetadata,...row}})}return result;"},
+      "id": "rg-simple-expand", "name": "Expand Rate Requests", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [120, 0]
+    },
+    {
+      "parameters": {"method":"GET","url":"={{$env.ROYALTYGUARD_RATE_API_URL || (($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/royalty-rate')}}","sendQuery":true,"sendHeaders":true,"headerParameters":{"parameters":[{"name":"X-N8N-Webhook-Secret","value":"={{$env.N8N_WEBHOOK_SECRET}}"}]},"queryParameters":{"parameters":[{"name":"platform","value":"={{$json.platform}}"},{"name":"territory","value":"={{$json.territory}}"},{"name":"tier","value":""},{"name":"statementPeriod","value":"={{$json.statementPeriod}}"}]},"options":{"timeout":30000}},
+      "id": "rg-simple-rate", "name": "HTTP Request - Get Royalty Rate", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [360, 0], "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {"mode":"runOnceForAllItems","language":"javaScript","jsCode":"const responses=$input.all(), rows=$('Expand Rate Requests').all();if(!rows.length||rows.length!==responses.length)throw new Error('Rate response count does not match royalty rows');const parse=(v,s,f)=>{const m=/^(0|[1-9]\\d*)(?:\\.(\\d+))?$/.exec(String(v));if(!m)throw new Error(f+' must be a non-negative decimal');const d=m[2]||'';if(d.length>s&&/[^0]/.test(d.slice(s)))throw new Error(f+' exceeds supported precision');return BigInt(m[1])*10n**BigInt(s)+BigInt((d.slice(0,s)).padEnd(s,'0')||'0')},fmt=(v,s)=>{const n=v<0n?-v:v;return(v<0n?'-':'')+(n/10n**BigInt(s)).toString()+'.'+(n%10n**BigInt(s)).toString().padStart(s,'0')},threshold=parse($env.ROYALTYGUARD_DISCREPANCY_THRESHOLD||'0.00',2,'threshold');let expected=0n,actual=0n,difference=0n,discrepancyCount=0;const results=rows.map((item,i)=>{const row=item.json,rate=responses[i].json.data?.rate??responses[i].json.rate;if(rate===undefined)throw new Error('Rate API response must contain rate');const actualCents=parse(row.actualPayout,2,'actualPayout'),expectedCents=(BigInt(row.eligibleUnits)*parse(rate,6,'rate')+5000n)/10000n,diff=expectedCents-actualCents,isDiscrepancy=diff>threshold;expected+=expectedCents;actual+=actualCents;difference+=diff;if(isDiscrepancy)discrepancyCount++;return {trackName:row.trackName,eligibleUnits:row.eligibleUnits,territory:row.territory,tier:null,actualPayout:fmt(actualCents,2),rate:String(rate),expectedPayout:fmt(expectedCents,2),difference:fmt(diff,2),shortfall:diff>0n?fmt(diff,2):'0.00',isDiscrepancy}});const first=rows[0].json;return [{json:{statementId:first.statementId,sourceFileId:first.sourceMetadata.sourceFileId,threshold:fmt(threshold,2),totalExpected:fmt(expected,2),totalActual:fmt(actual,2),totalDifference:fmt(difference,2),discrepancyCount,results,potentialDiscrepancy:discrepancyCount>0,resultLabel:'potential_discrepancy_for_review'}}];"},
+      "id": "rg-simple-calculate", "name": "Calculate Royalty Leakage", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [600, 0]
+    },
+    {
+      "parameters": {"conditions":{"options":{"caseSensitive":true,"leftValue":"","typeValidation":"strict","version":2},"conditions":[{"id":"rg-simple-leakage","leftValue":"={{$json.potentialDiscrepancy}}","operator":{"type":"boolean","operation":"true"}}],"combinator":"and"},"options":{}},
+      "id": "rg-simple-if", "name": "IF Leakage", "type": "n8n-nodes-base.if", "typeVersion": 2.2, "position": [840, 0]
+    },
+    {
+      "parameters": {"method":"POST","url":"={{($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/audit-results'}}","sendHeaders":true,"headerParameters":{"parameters":[{"name":"X-N8N-Webhook-Secret","value":"={{$env.N8N_WEBHOOK_SECRET}}"},{"name":"Content-Type","value":"application/json"}]},"sendBody":true,"specifyBody":"json","jsonBody":"={{JSON.stringify($json)}}","options":{"timeout":30000}},
+      "id": "rg-simple-persist", "name": "Persist Audit Results", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [1080, 0], "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 1000
+    }
+,
+    {
+      "parameters": {
+        "url": "={{'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent($json.id)}}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,parents"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "rg-simple-drive-file-metadata",
+      "name": "Fetch Google Drive File Metadata",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1320,
+        -240
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "name": "Google Drive OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const items = $input.all();\nif (!items.length) throw new Error('Google Drive file metadata is missing');\nreturn items.map((item) => {\n  const parents = item.json.parents;\n  if (!Array.isArray(parents) || parents.length !== 1 || typeof parents[0] !== 'string' || !parents[0].trim()) {\n    throw new Error('Google Drive file must have exactly one parent folder ID');\n  }\n  return { json: { ...item.json, parentFolderId: parents[0].trim() } };\n});"
+      },
+      "id": "rg-simple-resolve-drive-parent-folder",
+      "name": "Resolve Google Drive Parent Folder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1100,
+        -240
+      ]
+    }
+  ],
+  "connections": {
+    "Fetch Google Drive File Metadata": {
+      "main": [[{"node":"Resolve Google Drive Parent Folder","type":"main","index":0}]]
+    },
+    "Resolve Google Drive Parent Folder": {
+      "main": [[{"node":"Download File","type":"main","index":0}]]
+    },
+    "Google Drive Trigger":{"main":[[{"node":"Fetch Google Drive File Metadata","type":"main","index":0}]]},
+    "Download File":{"main":[[{"node":"Extract From File","type":"main","index":0}]]},
+    "Extract From File":{"main":[[{"node":"AI Agent - Normalize Statement","type":"main","index":0}],[{"node":"Normalize Royalty Data","type":"main","index":0}]]},
+    "Gemini Chat Model":{"ai_languageModel":[[{"node":"AI Agent - Normalize Statement","type":"ai_languageModel","index":0}]]},
+    "AI Agent - Normalize Statement":{"main":[[{"node":"Normalize Royalty Data","type":"main","index":0}]]},
+    "Normalize Royalty Data":{"main":[[{"node":"HTTP Request - Create Statement","type":"main","index":0}]]},
+    "HTTP Request - Create Statement":{"main":[[{"node":"Expand Rate Requests","type":"main","index":0}]]},
+    "Expand Rate Requests":{"main":[[{"node":"HTTP Request - Get Royalty Rate","type":"main","index":0}]]},
+    "HTTP Request - Get Royalty Rate":{"main":[[{"node":"Calculate Royalty Leakage","type":"main","index":0}]]},
+    "Calculate Royalty Leakage":{"main":[[{"node":"IF Leakage","type":"main","index":0}]]},
+    "IF Leakage":{"main":[[{"node":"Persist Audit Results","type":"main","index":0}],[{"node":"Persist Audit Results","type":"main","index":0}]]}
+  },
+  "pinData": {}, "active": false, "settings": {"executionOrder":"v1"}, "versionId": "royaltyguard-simplified-audit-v1", "meta": {"templateCredsSetupCompleted":false}, "tags": []
+}

@@ -153,7 +153,7 @@ export const createN8nStatement: RequestHandler = async (req, res, next) => {
 
   const rawMetadata = metadata as Record<string, unknown>
   const requiredFields = ['sourceFileId', 'fileName', 'mimeType'] as const
-  const optionalFields = ['sourceLocation', 'createdTime', 'modifiedTime'] as const
+  const optionalFields = ['sourceLocation', 'parentFolderId', 'createdTime', 'modifiedTime'] as const
   const metadataValues: Record<string, string> = {}
 
   for (const field of requiredFields) {
@@ -172,7 +172,8 @@ export const createN8nStatement: RequestHandler = async (req, res, next) => {
   for (const field of optionalFields) {
     const value = rawMetadata[field]
     if (value === undefined || value === null || value === '') continue
-    if (typeof value !== 'string' || value.length > 2048) {
+    const maximumLength = field === 'parentFolderId' ? 255 : 2048
+    if (typeof value !== 'string' || value.length > maximumLength || (field === 'parentFolderId' && !value.trim())) {
       res.status(400).json({
         success: false,
         error: { code: 'VALIDATION_ERROR', message: `sourceMetadata.${field} is invalid` },
@@ -208,6 +209,7 @@ export const createN8nStatement: RequestHandler = async (req, res, next) => {
     fileName: metadataValues.fileName,
     mimeType: metadataValues.mimeType,
     ...(metadataValues.sourceLocation ? { sourceLocation: metadataValues.sourceLocation } : {}),
+    ...(metadataValues.parentFolderId ? { parentFolderId: metadataValues.parentFolderId } : {}),
     ...(metadataValues.createdTime ? { createdTime: metadataValues.createdTime } : {}),
     ...(metadataValues.modifiedTime ? { modifiedTime: metadataValues.modifiedTime } : {}),
   }
@@ -231,7 +233,18 @@ export const createN8nStatement: RequestHandler = async (req, res, next) => {
         success: false,
         error: {
           code: 'N8N_ARTIST_NOT_FOUND',
-          message: 'Configured n8n statement artist was not found',
+          message: 'N8N_STATEMENT_ARTIST_ID does not match an existing artist; verify the ID or provide a mapped parentFolderId',
+        },
+      })
+      return
+    }
+
+    if (result.kind === 'folder_not_mapped') {
+      res.status(422).json({
+        success: false,
+        error: {
+          code: 'N8N_ARTIST_FOLDER_NOT_MAPPED',
+          message: `No artist is mapped to Google Drive folder "${result.folderId}". Add this folder ID to artist_statement_folders for the existing artist, then retry the statement.`,
         },
       })
       return
@@ -254,17 +267,6 @@ export const runN8nAudit: RequestHandler = async (req, res, next) => {
   try {
     const statementId = Number(req.params.id)
     const owner = await getN8nStatementOwner(statementId)
-
-    if (owner.kind === 'not_configured') {
-      res.status(503).json({
-        success: false,
-        error: {
-          code: 'N8N_ARTIST_NOT_CONFIGURED',
-          message: 'n8n statement artist is not configured',
-        },
-      })
-      return
-    }
 
     if (owner.kind === 'not_found') {
       res.status(404).json({

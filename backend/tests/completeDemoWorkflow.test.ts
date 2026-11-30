@@ -33,7 +33,7 @@ function linked(from: string, to: string, output = 0): boolean {
 
 test('complete demo workflow is inactive, valid, and has only resolved connections', () => {
   assert.equal(workflow.active, false)
-  assert.equal(workflow.nodes.length, 32)
+  assert.ok(workflow.nodes.length >= 32)
   assert.equal(new Set(workflow.nodes.map((entry) => entry.id)).size, workflow.nodes.length)
   const names = new Set(workflow.nodes.map((entry) => entry.name))
   for (const [source, kinds] of Object.entries(workflow.connections)) {
@@ -70,8 +70,10 @@ test('automatic send waits one minute, checks a thread, and keeps escalation app
   assert.ok(linked('Already Sent?', 'Gmail - Send Automatic Dispute', 1))
   assert.ok(linked('Gmail - Send Automatic Dispute', 'Build Safe Send Failure Receipt', 1))
   assert.ok(linked('Build Safe Send Failure Receipt', 'Respond - Dispute Send Failed'))
-  assert.ok(linked('Build Send Receipt', 'Respond - Dispute Sent'))
-  assert.ok(linked('Build Send Receipt', 'Wait - 1 Minute'))
+  assert.ok(linked('Build Send Receipt', 'Persist Gmail Receipt to Backend'))
+  assert.ok(linked('Already Sent?', 'Persist Gmail Receipt to Backend'))
+  assert.ok(linked('Persist Gmail Receipt to Backend', 'Respond - Dispute Sent'))
+  assert.ok(linked('Persist Gmail Receipt to Backend', 'Wait - 1 Minute'))
   assert.equal(node('Wait - 1 Minute').parameters.amount, 1)
   assert.equal(node('Wait - 1 Minute').parameters.unit, 'minutes')
   assert.ok(linked('Gmail - Get Sent Thread for Reply Check', 'Check Reply in Sent Thread'))

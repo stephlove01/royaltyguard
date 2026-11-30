@@ -124,11 +124,15 @@ not an API or backend schema change.
 
 ## 6. Backend Statement/Row Intake
 
-After canonical validation, n8n may call
-`POST /api/webhooks/n8n/statements` with `X-N8N-Webhook-Secret`. This stores
-statement metadata and source rows under the backend-configured demo artist;
-it does not calculate rates or audit results. This endpoint is an input
-intake/persistence boundary, not the primary financial engine.
+After canonical validation, n8n calls
+`POST /api/webhooks/n8n/statements` with `X-N8N-Webhook-Secret`. It fetches the
+Google Drive file metadata, validates the single parent folder ID, and passes
+it as `sourceMetadata.parentFolderId`. The backend resolves that exact folder
+through `artist_statement_folders` and associates the statement with the
+existing artist mapped to it. An unmapped folder fails; the backend does not
+create an artist or silently use another one. The legacy
+`N8N_STATEMENT_ARTIST_ID` is only used when no parent folder is supplied.
+Statement intake does not calculate rates or audit results.
 
 ## 7. Rate Retrieval Boundary
 
@@ -199,11 +203,32 @@ generates and saves a draft, the backend automatically sends it only when the
 recipient, required evidence, open-underpayment status, and persisted threshold
 are valid. No separate approval or send action is required.
 
+After Gmail returns a message ID, the workflow persists the receipt to
+`POST /api/webhooks/n8n/dispute-send-receipt` with the shared webhook secret
+before returning the same receipt to the backend's original request. The
+backend accepts either arrival path idempotently. Callback retries are limited
+to receipt persistence; the Gmail send node must not retry. A timeout or
+missing/mismatched receipt remains `send_uncertain` and must never trigger an
+automatic resend. After checking Gmail Sent or the n8n execution, an
+authenticated user may record a verified message ID through
+`POST /api/disputes/:id/confirm-delivery`; this records the receipt and does
+not send another email.
+
+The exported `royaltyguard-dispute-send.json` uses the production webhook path
+`/webhook/royaltyguard-multiplatform-approved-send`, matching the backend
+configuration example. Its Gmail error output marks only allowlisted
+definitive 4xx responses as safe pre-send failures; unknown, timeout, and 5xx
+outcomes stay uncertain. A safe failure requires an explicit user retry after
+the cause is corrected. A receipt without a Gmail message ID is returned as
+uncertain and is not posted to the receipt endpoint. The idempotent replay
+branch returns its previously stored Gmail receipt without reaching Gmail.
+
 ## 10. Webhook Security
 
 Backend webhook requests require `X-N8N-Webhook-Secret` matching
 `N8N_WEBHOOK_SECRET`. The value must come from n8n environment/credential
 configuration and must never appear in exported workflow JSON.
+The receipt callback uses the same protected backend endpoint and header.
 
 ## 11. Retry, Error, and Idempotency Behavior
 
@@ -215,6 +240,19 @@ which fails the execution; they cannot flow into later dispute actions.
 statement for a replay; unique database keys enforce one statement source,
 one audit per statement, and one discrepancy per audit/royalty row. Replaying
 the result endpoint updates those records rather than creating duplicates.
+
+Statement artist resolution uses the exact Google Drive parent-folder ID
+mapped to an existing artist by `artist_statement_folders`; no artist is
+created from a workflow request. If no folder mapping exists, return
+`N8N_ARTIST_FOLDER_NOT_MAPPED` and require an operator to map the folder before
+retrying. `N8N_STATEMENT_ARTIST_ID` remains a no-folder legacy fallback only.
+
+Dispute delivery reserves one send attempt atomically and uses
+`dispute-<id>` as the stable idempotency key. n8n stores successful receipts
+for replay and posts them to the backend before replying. Receipt persistence
+is idempotent for the same Gmail message ID. A lost confirmation leaves the
+dispute locked until verified delivery is recorded manually; no retry path
+automatically invokes Gmail.
 
 ## 12. Gemini Extraction Contract (TASK-071/072)
 

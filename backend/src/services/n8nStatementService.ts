@@ -1,5 +1,6 @@
 import { ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { pool } from '../database'
+import { resolveN8nStatementArtist } from './n8nArtistResolver'
 import { CanonicalRoyaltyStatement } from './royaltySchema'
 
 export interface N8nSourceMetadata {
@@ -7,6 +8,7 @@ export interface N8nSourceMetadata {
   fileName: string
   mimeType: string
   sourceLocation?: string
+  parentFolderId?: string
   createdTime?: string
   modifiedTime?: string
 }
@@ -28,10 +30,10 @@ export type CreateN8nStatementResult =
   | { kind: 'existing'; statementId: number; idempotentReplay: true }
   | { kind: 'not_configured' }
   | { kind: 'artist_not_found' }
+  | { kind: 'folder_not_mapped'; folderId: string }
 
 export type N8nStatementOwnerResult =
   | { kind: 'found'; userId: number }
-  | { kind: 'not_configured' }
   | { kind: 'not_found' }
 
 function configuredArtistId(): number | null {
@@ -48,9 +50,6 @@ function configuredArtistId(): number | null {
 export async function createN8nStatement(
   input: CreateN8nStatementInput,
 ): Promise<CreateN8nStatementResult> {
-  const artistId = configuredArtistId()
-  if (!artistId) return { kind: 'not_configured' }
-
   const connection = await pool.getConnection()
   let transactionStarted = false
 
@@ -73,16 +72,34 @@ export async function createN8nStatement(
       }
     }
 
-    const [artists] = await connection.execute<ArtistRow[]>(
-      'SELECT id FROM artists WHERE id = ? LIMIT 1 FOR UPDATE',
-      [artistId],
+    const resolution = await resolveN8nStatementArtist(
+      input.sourceMetadata.parentFolderId,
+      configuredArtistId(),
+      {
+        findByFolderId: async (folderId) => {
+          const [rows] = await connection.execute<ArtistRow[]>(
+            `SELECT artist_id AS id FROM artist_statement_folders
+            WHERE folder_id = ? LIMIT 1 FOR UPDATE`,
+            [folderId],
+          )
+          return rows[0] ? Number(rows[0].id) : null
+        },
+        exists: async (configuredId) => {
+          const [rows] = await connection.execute<ArtistRow[]>(
+            'SELECT id FROM artists WHERE id = ? LIMIT 1 FOR UPDATE',
+            [configuredId],
+          )
+          return Boolean(rows[0])
+        },
+      },
     )
 
-    if (!artists[0]) {
+    if (resolution.kind !== 'found') {
       await connection.rollback()
       transactionStarted = false
-      return { kind: 'artist_not_found' }
+      return resolution
     }
+    const artistId = resolution.artistId
 
     const storageLocation = `google-drive://${encodeURIComponent(input.sourceMetadata.sourceFileId)}`
     const [statementResult] = await connection.execute<ResultSetHeader>(
@@ -152,16 +169,13 @@ export async function createN8nStatement(
 export async function getN8nStatementOwner(
   statementId: number,
 ): Promise<N8nStatementOwnerResult> {
-  const artistId = configuredArtistId()
-  if (!artistId) return { kind: 'not_configured' }
-
   const [rows] = await pool.execute<StatementOwnerRow[]>(
     `SELECT a.user_id AS userId
     FROM statements AS s
     INNER JOIN artists AS a ON a.id = s.artist_id
-    WHERE s.id = ? AND a.id = ?
+    WHERE s.id = ?
     LIMIT 1`,
-    [statementId, artistId],
+    [statementId],
   )
 
   return rows[0]

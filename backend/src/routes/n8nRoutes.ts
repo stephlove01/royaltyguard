@@ -7,10 +7,21 @@ import {
   statementUploaded,
   validateN8nStatementId,
 } from '../controllers/n8nController'
+import {
+  persistN8nDisputeSendReceipt,
+  validateN8nDisputeSendReceipt,
+} from '../controllers/disputesController'
 import requireN8nWebhookSecret from '../middleware/requireN8nWebhookSecret'
 import { validateRequest } from '../middleware/validateRequest'
 
 const n8nRoutes = Router()
+
+n8nRoutes.post(
+  '/dispute-send-receipt',
+  requireN8nWebhookSecret,
+  validateN8nDisputeSendReceipt,
+  persistN8nDisputeSendReceipt,
+)
 
 n8nRoutes.get(
   '/royalty-rate',

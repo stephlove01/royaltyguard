@@ -248,7 +248,7 @@ export async function reserveDisputeForSending(
     INNER JOIN artists AS a ON a.id = s.artist_id
     SET dp.status = 'sending',
         dp.send_attempted_at = CURRENT_TIMESTAMP
-    WHERE dp.id = ? AND a.user_id = ? AND dp.status = 'draft'
+    WHERE dp.id = ? AND a.user_id = ? AND dp.status IN ('draft', 'send_failed')
       AND dp.send_attempted_at IS NULL
       AND d.status = 'open' AND d.difference > d.threshold`,
     [disputeId, userId],
@@ -264,7 +264,8 @@ export async function releaseDisputeSend(disputeId: number, userId: number): Pro
     INNER JOIN audits AS au ON au.id = d.audit_id
     INNER JOIN statements AS s ON s.id = au.statement_id
     INNER JOIN artists AS a ON a.id = s.artist_id
-    SET dp.status = 'send_failed'
+    SET dp.status = 'send_failed',
+        dp.send_attempted_at = NULL
     WHERE dp.id = ? AND a.user_id = ? AND dp.status = 'sending'`,
     [disputeId, userId],
   )
@@ -310,7 +311,91 @@ export async function markDisputeSent(
     ],
   )
 
-  if (result.affectedRows !== 1) return null
+  if (result.affectedRows !== 1) {
+    const existing = await getDisputeForUser(disputeId, userId)
+    return existing?.status === 'sent' &&
+      existing.providerMessageId === receipt.messageId
+      ? existing
+      : null
+  }
 
+  return getDisputeForUser(disputeId, userId)
+}
+
+export async function recordN8nDisputeSendReceipt(
+  disputeId: number,
+  receipt: SendReceipt,
+): Promise<boolean> {
+  const [result] = await pool.execute<ResultSetHeader>(
+    `UPDATE disputes
+    SET status = 'sent',
+        sent_at = COALESCE(sent_at, CURRENT_TIMESTAMP),
+        send_attempted_at = COALESCE(send_attempted_at, CURRENT_TIMESTAMP),
+        provider_message_id = ?,
+        provider_thread_id = ?,
+        send_receipt = ?
+    WHERE id = ? AND status IN ('sending', 'send_uncertain')
+      AND send_attempted_at IS NOT NULL`,
+    [
+      receipt.messageId,
+      receipt.threadId ?? null,
+      JSON.stringify(receipt),
+      disputeId,
+    ],
+  )
+
+  if (result.affectedRows === 1) return true
+
+  const [rows] = await pool.execute<DisputeRecord[]>(
+    `SELECT id, status, provider_message_id AS providerMessageId
+    FROM disputes
+    WHERE id = ?
+    LIMIT 1`,
+    [disputeId],
+  )
+  return rows[0]?.status === 'sent' && rows[0].providerMessageId === receipt.messageId
+}
+
+export async function confirmUncertainDisputeSentForUser(
+  disputeId: number,
+  userId: number,
+  messageId: string,
+  threadId?: string | null,
+): Promise<DisputeRecord | null> {
+  const receipt: SendReceipt = {
+    success: true,
+    provider: 'gmail',
+    deliveryStatus: 'sent',
+    disputeId,
+    idempotencyKey: `dispute-${disputeId}`,
+    messageId,
+    threadId: threadId ?? null,
+    sentAt: new Date().toISOString(),
+    confirmationSource: 'manual_gmail_review',
+    confirmedBy: userId,
+  }
+  const [result] = await pool.execute<ResultSetHeader>(
+    `UPDATE disputes AS dp
+    INNER JOIN discrepancies AS d ON d.id = dp.discrepancy_id
+    INNER JOIN audits AS au ON au.id = d.audit_id
+    INNER JOIN statements AS s ON s.id = au.statement_id
+    INNER JOIN artists AS a ON a.id = s.artist_id
+    SET dp.status = 'sent',
+        dp.sent_at = CURRENT_TIMESTAMP,
+        dp.provider_message_id = ?,
+        dp.provider_thread_id = ?,
+        dp.send_receipt = ?
+    WHERE dp.id = ? AND a.user_id = ? AND dp.status = 'send_uncertain'
+      AND dp.send_attempted_at IS NOT NULL`,
+    [
+      messageId,
+      threadId ?? null,
+      JSON.stringify(receipt),
+      disputeId,
+      userId,
+    ],
+  )
+
+  if (result.affectedRows !== 1) return null
   return getDisputeForUser(disputeId, userId)
 }

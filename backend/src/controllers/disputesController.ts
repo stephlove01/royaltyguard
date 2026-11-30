@@ -3,10 +3,12 @@ import { AuthenticatedRequest } from '../middleware/authenticateToken'
 import { validateRequest } from '../middleware/validateRequest'
 import {
   createDisputeForUser,
+  confirmUncertainDisputeSentForUser,
   getDisputeForUser,
   listDisputesForUser,
   markDisputeSent,
   markDisputeSendUncertain,
+  recordN8nDisputeSendReceipt,
   releaseDisputeSend,
   reserveDisputeForSending,
   updateDisputeDraftForUser,
@@ -14,6 +16,7 @@ import {
 import { createAiDisputeDraftForUser } from '../services/disputeDraftService'
 import {
   buildDisputeWebhookUrl,
+  parseSuccessfulSendReceipt,
   sendDisputeAutomatically,
   type DisputeSendOutcome,
 } from '../services/disputeSendService'
@@ -121,6 +124,55 @@ export const validateCreateDisputeDraft = validateRequest({ recipient: recipient
 export const validateUpdateDispute = validateRequest({
   subject: subjectRule,
   body: bodyRule,
+})
+
+export const validateManualDeliveryConfirmation = validateRequest({
+  messageId: {
+    type: 'string',
+    required: true,
+    validate: (value) =>
+      typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 255,
+    invalidMessage: 'messageId must be non-empty and 255 characters or fewer',
+  },
+  threadId: {
+    type: 'string',
+    validate: (value) => typeof value === 'string' && value.trim().length <= 255,
+    invalidMessage: 'threadId must be 255 characters or fewer',
+  },
+})
+
+export const validateN8nDisputeSendReceipt = validateRequest({
+  success: {
+    type: 'boolean',
+    required: true,
+    validate: (value) => value === true,
+    invalidMessage: 'success must be true',
+  },
+  provider: {
+    type: 'string',
+    required: true,
+    validate: (value) => value === 'gmail',
+    invalidMessage: 'provider must be gmail',
+  },
+  disputeId: {
+    type: 'number',
+    required: true,
+    validate: (value) => Number.isSafeInteger(value) && Number(value) > 0,
+    invalidMessage: 'disputeId must be a positive integer',
+  },
+  idempotencyKey: { type: 'string', required: true },
+  messageId: {
+    type: 'string',
+    required: true,
+    validate: (value) => typeof value === 'string' && value.trim().length <= 255,
+    invalidMessage: 'messageId must be 255 characters or fewer',
+  },
+  deliveryStatus: {
+    type: 'string',
+    required: true,
+    validate: (value) => value === 'sent',
+    invalidMessage: 'deliveryStatus must be sent',
+  },
 })
 
 function configuredDisputeWebhookUrl(): string | undefined {
@@ -396,6 +448,87 @@ export const sendDispute: RequestHandler = async (req, res, next) => {
         })
         return
     }
+  } catch (error) {
+    next(error)
+  }
+}
+
+export const resolveUncertainDisputeDelivery: RequestHandler = async (req, res, next) => {
+  const userId = (req as AuthenticatedRequest).user.id
+  const disputeId = Number(req.params.id)
+  const body = req.body as { messageId: string; threadId?: string }
+
+  try {
+    const dispute = await confirmUncertainDisputeSentForUser(
+      disputeId,
+      userId,
+      body.messageId.trim(),
+      body.threadId?.trim(),
+    )
+    if (dispute) {
+      res.status(200).json({ success: true, data: { dispute } })
+      return
+    }
+
+    const existing = await getDisputeForUser(disputeId, userId)
+    if (!existing) {
+      sendNotFound(res)
+      return
+    }
+
+    res.status(409).json({
+      success: false,
+      error: {
+        code: 'DISPUTE_NOT_UNCERTAIN',
+        message: 'Only an uncertain dispute with a recorded send attempt can be confirmed',
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export const persistN8nDisputeSendReceipt: RequestHandler = async (req, res, next) => {
+  const receipt = req.body as Record<string, unknown>
+  const disputeId = receipt.disputeId
+  const idempotencyKey = receipt.idempotencyKey
+  if (
+    typeof disputeId !== 'number' ||
+    !Number.isSafeInteger(disputeId) ||
+    typeof idempotencyKey !== 'string'
+  ) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'INVALID_DISPUTE_SEND_RECEIPT', message: 'A valid dispute receipt is required' },
+    })
+    return
+  }
+  const validReceipt = parseSuccessfulSendReceipt(
+    receipt,
+    disputeId,
+    `dispute-${disputeId}`,
+  )
+  if (!validReceipt) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'INVALID_DISPUTE_SEND_RECEIPT', message: 'A valid Gmail delivery receipt is required' },
+    })
+    return
+  }
+
+  try {
+    const persisted = await recordN8nDisputeSendReceipt(disputeId, validReceipt)
+    if (!persisted) {
+      res.status(409).json({
+        success: false,
+        error: {
+          code: 'DISPUTE_SEND_ATTEMPT_NOT_FOUND',
+          message: 'No active send attempt exists for this dispute',
+        },
+      })
+      return
+    }
+    res.status(200).json({ success: true, data: { receipt: validReceipt } })
   } catch (error) {
     next(error)
   }

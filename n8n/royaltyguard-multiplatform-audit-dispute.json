@@ -1,0 +1,1882 @@
+{
+  "name": "RoyaltyGuard - Multi-Platform Audit and Automatic Dispute Follow-up",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "event": "fileCreated",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "={{$env.ROYALTYGUARD_STATEMENTS_FOLDER_ID}}",
+          "mode": "id"
+        }
+      },
+      "id": "royaltyguard-processing-drive-trigger",
+      "name": "Google Drive Trigger",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "name": "Google Drive OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{$json.id}}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "royaltyguard-processing-download",
+      "name": "Get / Download Statement File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        -820,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "name": "Google Drive OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "processing-source-file-id",
+              "name": "sourceFileId",
+              "value": "={{$('Google Drive Trigger').item.json.id}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-file-name",
+              "name": "fileName",
+              "value": "={{$('Google Drive Trigger').item.json.name || ''}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-mime-type",
+              "name": "mimeType",
+              "value": "={{$('Google Drive Trigger').item.json.mimeType || 'application/octet-stream'}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-source-location",
+              "name": "sourceLocation",
+              "value": "={{$('Google Drive Trigger').item.json.webViewLink || ('https://drive.google.com/open?id=' + $('Google Drive Trigger').item.json.id)}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-created-time",
+              "name": "createdTime",
+              "value": "={{$('Google Drive Trigger').item.json.createdTime || ''}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-modified-time",
+              "name": "modifiedTime",
+              "value": "={{$('Google Drive Trigger').item.json.modifiedTime || ''}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-platform",
+              "name": "platform",
+              "value": "={{$('Google Drive Trigger').item.json.appProperties?.platform || $env.ROYALTYGUARD_PLATFORM || ''}}",
+              "type": "string"
+            },
+            {
+              "id": "processing-statement-period",
+              "name": "statementPeriod",
+              "value": "={{$('Google Drive Trigger').item.json.appProperties?.statementPeriod || $env.ROYALTYGUARD_STATEMENT_PERIOD || ''}}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "includeBinary": true
+        }
+      },
+      "id": "royaltyguard-processing-metadata",
+      "name": "Prepare Statement Metadata",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -600,
+        0
+      ]
+    },
+    {
+      "id": "rgm-validate-file",
+      "name": "Validate File, Platform, and Period",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -360,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const patterns = [[/\\bspotify\\b/i,'Spotify'],[/\\bapple(?: music)?\\b/i,'Apple Music'],[/\\byoutube(?: music)?\\b/i,'YouTube Music'],[/\\bamazon(?: music)?\\b/i,'Amazon Music'],[/\\baudiomack\\b/i,'Audiomack']];\nconst periodPattern = /^(?:\\d{4}|\\d{4}-\\d{2}|\\d{4}-\\d{2}-\\d{2}|\\d{4}-Q[1-4])$/i;\nreturn $input.all().map(item => { const drive=$('Google Drive Trigger').first().json||{}, props=drive.appProperties||{}; const name=String(item.json.fileName||drive.name||''); const mime=String(item.json.mimeType||drive.mimeType||'').toLowerCase(); const ext=name.toLowerCase().split('.').pop(); const fileType=(ext==='csv'||mime==='text/csv'||mime==='application/csv')?'csv':(ext==='pdf'||mime==='application/pdf')?'pdf':''; const explicit=String(props.platform||$env.ROYALTYGUARD_PLATFORM||'').trim(); const platform=explicit||(patterns.find(([re])=>re.test(name))||[])[1]||''; const inferred=name.match(/\\b20\\d{2}(?:-Q[1-4]|-(?:0[1-9]|1[0-2])(?:-\\d{2})?)?\\b/i)?.[0]||''; const statementPeriod=String(props.statementPeriod||$env.ROYALTYGUARD_STATEMENT_PERIOD||inferred).toUpperCase(); const error=!fileType?'Unsupported file type; CSV and PDF only':!platform?'Platform missing; set Drive appProperties.platform or ROYALTYGUARD_PLATFORM':(!statementPeriod||!periodPattern.test(statementPeriod))?'Statement period missing or invalid': ''; return {json:{...item.json,valid:!error,error,fileType,platform,statementPeriod,syntheticDemo:props.syntheticDemo===true||props.syntheticDemo==='true'},binary:item.binary}; });"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "rgm-supported",
+      "name": "Supported File and Metadata?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -120,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rgm-supported-condition",
+              "leftValue": "={{$json.valid}}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "rgm-csv",
+      "name": "CSV File?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        100,
+        -120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rgm-csv-condition",
+              "leftValue": "={{$json.fileType}}",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "singleValue": true
+              },
+              "rightValue": "csv"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "operation": "csv",
+        "binaryPropertyName": "data",
+        "options": {
+          "delimiter": ",",
+          "enableBOM": true,
+          "headerRow": true,
+          "relaxQuotes": false,
+          "skipRecordsWithErrors": {
+            "value": {
+              "enabled": false
+            }
+          }
+        }
+      },
+      "id": "rgm-extract-csv",
+      "name": "Extract CSV",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.1,
+      "position": [
+        -160,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "rgm-extract-pdf",
+      "name": "Extract PDF",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.1,
+      "position": [
+        340,
+        80
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "data",
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "text": "={{JSON.stringify({fileMetadata: $('Validate File, Platform, and Period').first().json, sourceData: $json})}}",
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"properties\": {\n    \"rows\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"properties\": {\n          \"trackName\": {\n            \"type\": \"string\"\n          },\n          \"plays\": {\n            \"type\": \"integer\",\n            \"minimum\": 0\n          },\n          \"territory\": {\n            \"type\": \"string\"\n          },\n          \"tier\": {\n            \"type\": [\n              \"string\",\n              \"null\"\n            ]\n          },\n          \"actualPayout\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"trackName\",\n          \"plays\",\n          \"territory\",\n          \"actualPayout\"\n        ]\n      }\n    },\n    \"uncertainFields\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"string\"\n      }\n    }\n  },\n  \"required\": [\n    \"rows\",\n    \"uncertainFields\"\n  ]\n}",
+        "options": {
+          "systemPromptTemplate": "Map only source values into the schema. Input is one CSV row or extracted PDF text. CSV produces exactly one row; PDF may produce multiple. Copy values only. Do not infer missing values or calculate rates, payouts, differences, shortfalls, or discrepancy status. List all missing or ambiguous fields in uncertainFields."
+        }
+      },
+      "id": "rgm-normalize-ai",
+      "name": "AI - Normalize Statement (Information Extractor)",
+      "type": "@n8n/n8n-nodes-langchain.informationExtractor",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {}
+      },
+      "id": "rgm-gemini",
+      "name": "Gemini Chat Model - Configure Credential",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        240
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "id": "rgm-validate-rows",
+      "name": "Validate AI Output and Normalize Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "try { const meta=$('Validate File, Platform, and Period').first().json; const out=$input.all(); const src=meta.fileType==='csv'?$('Extract CSV').all():$('Extract PDF').all(); const val=(r,names)=>{for(const n of names)if(r[n]!==undefined&&r[n]!==null&&String(r[n]).trim()!=='')return String(r[n]).trim();throw Error('Source missing '+names[0]);}; const normalized=[]; if(meta.fileType==='csv'&&out.length!==src.length)throw Error('AI and CSV row counts differ'); if(meta.fileType==='pdf'&&(out.length!==1||src.length!==1))throw Error('PDF extraction must yield one document'); for(let i=0;i<out.length;i++){const shape=out[i].json.output, source=src[i].json; if(!shape||!Array.isArray(shape.rows)||!Array.isArray(shape.uncertainFields))throw Error('AI normalization schema invalid'); if(shape.uncertainFields.length)throw Error('Uncertain source fields: '+shape.uncertainFields.join(', ')); if(meta.fileType==='csv'&&shape.rows.length!==1)throw Error('CSV item must map to one row'); if(meta.fileType==='pdf'&&(!shape.rows.length||shape.rows.length>10000))throw Error('PDF row count invalid'); const text=String(source.text||source.data||''); for(const r of shape.rows){const row={trackName:String(r.trackName||'').trim(),plays:r.plays,territory:String(r.territory||'').trim().toUpperCase(),tier:r.tier==null||r.tier===''?null:String(r.tier).trim(),actualPayout:String(r.actualPayout||'').trim()}; if(!row.trackName||!Number.isSafeInteger(row.plays)||row.plays<0||!row.territory||!/^(?:0|[1-9]\\d*)(?:\\.\\d{1,2})?$/.test(row.actualPayout))throw Error('AI row has missing or invalid fields'); if(meta.fileType==='csv'){const plays=val(source,['eligibleUnits','eligible_units','plays','streams','units']); if(String(row.plays)!==plays||row.trackName!==val(source,['trackName','track_name','track','title'])||row.territory!==val(source,['territory','country','countryCode']).toUpperCase()||row.actualPayout!==val(source,['actualPayout','actual_payout','payout','royalty']))throw Error('AI row differs from CSV source'); const tier=source.tier??source.rateTier??null; if(tier!=null&&String(tier).trim()&&row.tier!==String(tier).trim())throw Error('AI tier differs from CSV source');} else {const has=(v)=>text.includes(String(v)); if(!text||!has(row.trackName)||!has(row.plays)||!text.toUpperCase().includes(row.territory)||!has(row.actualPayout)||(row.tier&&!has(row.tier)))throw Error('PDF row values do not match extracted text');} normalized.push({trackName:row.trackName,eligibleUnits:String(row.plays),territory:row.territory,tier:row.tier,actualPayout:row.actualPayout}); }} if(!normalized.length)throw Error('No records extracted'); return [{json:{valid:true,platform:meta.platform,statementPeriod:meta.statementPeriod,rows:normalized,syntheticDemo:meta.syntheticDemo,validationMode:meta.fileType==='csv'?'exact_csv_field_match':'pdf_text_match_review_required',sourceMetadata:{parentFolderId:$('Resolve Google Drive Parent Folder').first().json.parentFolderId,sourceFileId:meta.sourceFileId,fileName:meta.fileName,mimeType:meta.mimeType,sourceLocation:meta.sourceLocation,createdTime:meta.createdTime||undefined,modifiedTime:meta.modifiedTime||undefined,syntheticDemo:meta.syntheticDemo}}}]; } catch(e){const m=$('Validate File, Platform, and Period').first().json||{}; return [{json:{valid:false,error:e.message||'Validation failed',platform:m.platform||null}}];}"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "rgm-normalized",
+      "name": "Normalized Data Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        780,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rgm-normalized-condition",
+              "leftValue": "={{$json.valid}}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/statements'}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Webhook-Secret",
+              "value": "={{$env.N8N_WEBHOOK_SECRET}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify({platform: $json.platform, statementPeriod: $json.statementPeriod, rows: $json.rows, sourceMetadata: $json.sourceMetadata})}}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "rgm-statement-intake",
+      "name": "HTTP - Submit Statement / Rows to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const submitted = $input.all();\nconst statements = $('Validate AI Output and Normalize Rows').all();\nif (submitted.length !== statements.length) throw new Error('Backend statement acknowledgement count does not match input');\nconst output = [];\nfor (let index = 0; index < statements.length; index++) {\n  const statement = statements[index].json;\n  const statementId = submitted[index].json.data?.statementId;\n  if (!Number.isSafeInteger(Number(statementId)) || Number(statementId) < 1) throw new Error('Backend did not return a valid statementId');\n  for (const row of statement.rows) {\n    output.push({ json: { statementId: Number(statementId), platform: statement.platform, statementPeriod: statement.statementPeriod, sourceMetadata: statement.sourceMetadata, syntheticDemo: statement.syntheticDemo, ...row } });\n  }\n}\nreturn output;"
+      },
+      "id": "rgm-expand-rate-rows",
+      "name": "Expand Rows For Rate Retrieval",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{$env.ROYALTYGUARD_RATE_API_URL || (($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/royalty-rate')}}",
+        "sendQuery": true,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Webhook-Secret",
+              "value": "={{$env.N8N_WEBHOOK_SECRET}}"
+            }
+          ]
+        },
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "platform",
+              "value": "={{$json.platform}}"
+            },
+            {
+              "name": "territory",
+              "value": "={{$json.territory}}"
+            },
+            {
+              "name": "tier",
+              "value": "={{$json.tier || ''}}"
+            },
+            {
+              "name": "statementPeriod",
+              "value": "={{$json.statementPeriod}}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "rgm-get-rate",
+      "name": "HTTP Request - Get Royalty Rate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1080,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "rgm-resolve-rate",
+      "name": "Resolve Backend or Synthetic Demo Rate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const responses=$input.all(), rows=$('Expand Rows For Rate Retrieval').all(); if(responses.length!==rows.length)throw Error('Rate response count mismatch'); let demos={}; try{demos=JSON.parse($env.ROYALTYGUARD_DEMO_RATES_JSON||'{}')}catch{throw Error('ROYALTYGUARD_DEMO_RATES_JSON invalid JSON')} return rows.map((entry,i)=>{const row=entry.json,r=responses[i].json,rate=r.data?.rate??r.rate,source=r.data?.source??r.source; if(rate!==undefined&&rate!==null&&r.success!==false)return {json:{...row,rate:String(rate),rateSource:String(source||'configured_backend_rate')}}; if(row.syntheticDemo===true&&typeof demos[row.platform]==='string'&&/^(?:0|[1-9]\\d*)(?:\\.\\d{1,6})?$/.test(demos[row.platform]))return {json:{...row,rate:demos[row.platform],rateSource:'synthetic_demo_config'}}; throw Error('No configured rate for '+row.platform+' '+row.territory+'; demo fallback is synthetic-only')});"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const rates=$input.all(), rows=$('Expand Rows For Rate Retrieval').all(); if(rates.length!==rows.length)throw Error('Rate count mismatch'); const p=(v,s)=>{const m=/^(0|[1-9]\\d*)(?:\\.(\\d+))?$/.exec(String(v));if(!m)throw Error('Invalid decimal');const f=m[2]||'';if(f.length>s&&/[^0]/.test(f.slice(s)))throw Error('Precision too high');return BigInt(m[1])*10n**BigInt(s)+BigInt(f.slice(0,s).padEnd(s,'0')||'0')}; const fmt=(v,s)=>{const n=v<0n?-v:v;return(v<0n?'-':'')+(n/10n**BigInt(s))+'.'+(n%10n**BigInt(s)).toString().padStart(s,'0')}; const threshold=p($env.ROYALTYGUARD_DISCREPANCY_THRESHOLD||'0.00',2); return rows.map((it,i)=>{const r=it.json, rate=rates[i].json, micros=p(rate.rate,6), actual=p(r.actualPayout,2), expected=(BigInt(r.eligibleUnits)*micros+5000n)/10000n, difference=expected-actual;return {json:{statementId:r.statementId,sourceMetadata:r.sourceMetadata,platform:r.platform,statementPeriod:r.statementPeriod,trackName:r.trackName,eligibleUnits:r.eligibleUnits,territory:r.territory,tier:r.tier,actualPayout:fmt(actual,2),rate:String(rate.rate),rateSource:rate.rateSource,expectedPayout:fmt(expected,2),difference:fmt(difference,2),shortfall:difference>0n?fmt(difference,2):'0.00',threshold:fmt(threshold,2),isDiscrepancy:difference>threshold,resultLabel:'potential_discrepancy'}}});"
+      },
+      "id": "rgm-calculate",
+      "name": "Code - Calculate Expected Payout",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "royaltyguard-above-threshold",
+              "leftValue": "={{$json.isDiscrepancy}}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "rgm-threshold",
+      "name": "IF - Above Threshold?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1560,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "result-discrepancy",
+              "name": "result",
+              "value": "discrepancy_detected",
+              "type": "string"
+            },
+            {
+              "id": "result-discrepancy-data",
+              "name": "auditResult",
+              "value": "={{$json}}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "rgm-discrepancy",
+      "name": "Discrepancy Detected",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1800,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "result-no-discrepancy",
+              "name": "result",
+              "value": "no_discrepancy",
+              "type": "string"
+            },
+            {
+              "id": "result-no-discrepancy-data",
+              "name": "auditResult",
+              "value": "={{$json}}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "rgm-no-discrepancy",
+      "name": "No Discrepancy",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1800,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const calculated = $('Code - Calculate Expected Payout').all().map((item) => item.json);\nif (calculated.length === 0) throw new Error('No calculated results are available for persistence');\nfunction parseCents(value, allowNegative) {\n  const text = String(value);\n  const pattern = allowNegative ? /^(-?)(0|[1-9]\\d*)\\.(\\d{2})$/ : /^(0|[1-9]\\d*)\\.(\\d{2})$/;\n  const match = pattern.exec(text);\n  if (!match) throw new Error('Calculated result contains an invalid money value');\n  const negative = allowNegative && match[1] === '-';\n  const whole = allowNegative ? match[2] : match[1];\n  const fraction = allowNegative ? match[3] : match[2];\n  const cents = BigInt(whole) * 100n + BigInt(fraction);\n  return negative ? -cents : cents;\n}\nfunction formatCents(value) {\n  const negative = value < 0n;\n  const absolute = negative ? -value : value;\n  return (negative ? '-' : '') + (absolute / 100n).toString() + '.' + (absolute % 100n).toString().padStart(2, '0');\n}\nconst groups = new Map();\nfor (const result of calculated) {\n  const sourceFileId = String(result.sourceMetadata?.sourceFileId || '');\n  if (!sourceFileId || !Number.isSafeInteger(Number(result.statementId))) throw new Error('Persistence result is missing statement/source identity');\n  let group = groups.get(sourceFileId);\n  if (!group) {\n    group = { statementId: Number(result.statementId), sourceFileId, threshold: result.threshold, totalExpectedCents: 0n, totalActualCents: 0n, totalDifferenceCents: 0n, results: [], discrepancyCount: 0 };\n    groups.set(sourceFileId, group);\n  }\n  if (group.statementId !== Number(result.statementId) || group.threshold !== result.threshold) throw new Error('Inconsistent statement identity or threshold in calculation results');\n  group.totalExpectedCents += parseCents(result.expectedPayout, false);\n  group.totalActualCents += parseCents(result.actualPayout, false);\n  group.totalDifferenceCents += parseCents(result.difference, true);\n  if (result.isDiscrepancy === true) group.discrepancyCount++;\n  group.results.push({ trackName: result.trackName, eligibleUnits: result.eligibleUnits, territory: result.territory, tier: result.tier, actualPayout: result.actualPayout, rate: result.rate, expectedPayout: result.expectedPayout, difference: result.difference, shortfall: result.shortfall, isDiscrepancy: result.isDiscrepancy });\n}\nreturn Array.from(groups.values(), (group) => ({ json: { statementId: group.statementId, sourceFileId: group.sourceFileId, threshold: group.threshold, totalExpected: formatCents(group.totalExpectedCents), totalActual: formatCents(group.totalActualCents), totalDifference: formatCents(group.totalDifferenceCents), discrepancyCount: group.discrepancyCount, results: group.results } }));"
+      },
+      "id": "rgm-package-audit",
+      "name": "Code - Package Audit Persistence Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2040,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/audit-results'}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Webhook-Secret",
+              "value": "={{$env.N8N_WEBHOOK_SECRET}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json)}}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "rgm-persist-audit",
+      "name": "HTTP - Persist Audit Results to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2280,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "persisted-audit-result",
+              "name": "result",
+              "value": "audit_result_persisted",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "rgm-audit-persisted",
+      "name": "Audit Result Persisted",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2520,
+        0
+      ]
+    },
+    {
+      "id": "rgm-audit-summary",
+      "name": "Build Final Audit Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2760,
+        -180
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const meta=$('Validate AI Output and Normalize Rows').first().json, rows=$('Code - Calculate Expected Payout').all().map(x=>x.json), saved=$input.first().json||{}, flagged=rows.filter(x=>x.isDiscrepancy); return [{json:{status:'audit_complete',platform:meta.platform,statementPeriod:meta.statementPeriod,processedRecords:rows.length,potentialDiscrepancies:flagged.map(x=>({trackName:x.trackName,expectedPayout:x.expectedPayout,actualPayout:x.actualPayout,difference:x.difference,rateSource:x.rateSource,label:'potential_discrepancy_for_review'})),demoRateRecords:rows.filter(x=>x.rateSource==='synthetic_demo_config').length,auditPersistence:saved.success===true?'persisted':'backend_acknowledgement_received',draftStatus:flagged.length?'generate_and_review_in_authenticated_RoyaltyGuard_app':'not_needed',emailStatus:'not_sent',replyStatus:'not_checked',validationMode:meta.validationMode,manualReviewRequired:meta.validationMode==='pdf_text_match_review_required',errors:[]}}];"
+      }
+    },
+    {
+      "id": "rgm-error-summary",
+      "name": "Build Workflow Error Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2760,
+        360
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const errors=$input.all().map(x=>String(x.json?.error?.message||x.json?.error||x.json?.message||'Workflow step failed').slice(0,300)); const drive=$('Google Drive Trigger').first().json||{}; return [{json:{status:'error_review_required',platform:drive.appProperties?.platform||$env.ROYALTYGUARD_PLATFORM||null,processedRecords:0,potentialDiscrepancies:[],draftStatus:'not_started',emailStatus:'not_sent',replyStatus:'not_checked',errors:errors.map(message=>({message}))}}];"
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "royaltyguard-multiplatform-approved-send",
+        "responseMode": "responseNode",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "rgm-approved-send",
+      "name": "Webhook - Backend Automatic Dispute",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        0
+      ],
+      "webhookId": "royaltyguard-multiplatform-approved-send",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "RoyaltyGuard Webhook Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const SECRET_HEADER = 'x-n8n-webhook-secret'\n\nfunction readHeader(headers, name) {\n  if (!headers || typeof headers !== 'object') return undefined\n  const target = name.toLowerCase()\n  for (const key of Object.keys(headers)) {\n    if (key.toLowerCase() === target) {\n      const value = headers[key]\n      return Array.isArray(value) ? value[0] : value\n    }\n  }\n  return undefined\n}\n\nfunction decimalCents(value, name) {\n  if (typeof value !== 'string') throw new Error(name + ' must be a decimal string')\n  const match = /^(-?)(0|[1-9]\\d*)(?:\\.(\\d{1,2}))?$/.exec(value.trim())\n  if (!match) throw new Error(name + ' must be a valid amount with at most two decimal places')\n  const cents = BigInt(match[2]) * 100n + BigInt((match[3] || '').padEnd(2, '0') || '0')\n  return match[1] ? -cents : cents\n}\n\nconst configuredSecret = $env.N8N_WEBHOOK_SECRET\nconst item = $input.first().json\nconst suppliedSecret = readHeader(item.headers || {}, SECRET_HEADER)\nif (!configuredSecret) throw new Error('N8N_WEBHOOK_SECRET is not configured')\nif (!suppliedSecret || suppliedSecret !== configuredSecret) throw new Error('Invalid or missing webhook secret')\n\nconst body = item.body && typeof item.body === 'object' ? item.body : item\nconst dispute = body.dispute\nconst idempotencyKey = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : ''\nif (body.deliveryMode !== 'automatic') throw new Error('deliveryMode must be automatic')\nif (!idempotencyKey) throw new Error('idempotencyKey is required')\nif (!dispute || typeof dispute !== 'object') throw new Error('dispute payload is required')\n\nconst recipient = typeof dispute.recipient === 'string' ? dispute.recipient.trim() : ''\nconst subject = typeof dispute.subject === 'string' ? dispute.subject.trim() : ''\nconst message = typeof dispute.body === 'string' ? dispute.body.trim() : ''\nconst disputeId = dispute.id\nif (!Number.isSafeInteger(disputeId) || disputeId <= 0) throw new Error('dispute.id must be a positive integer')\nif (idempotencyKey !== 'dispute-' + disputeId) throw new Error('idempotencyKey must match dispute.id')\nif (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(recipient)) throw new Error('dispute.recipient must be a valid email address')\nif (!subject || subject.length > 255) throw new Error('dispute.subject is required and must be 255 characters or fewer')\nif (!message || message.length > 20000) throw new Error('dispute.body is required and must be 20,000 characters or fewer')\nfor (const field of ['artistName', 'platform', 'trackName', 'statementPeriod']) {\n  if (typeof dispute[field] !== 'string' || !dispute[field].trim()) throw new Error('dispute.' + field + ' is required')\n}\n\nconst audit = dispute.audit\nif (!audit || typeof audit !== 'object' || !Number.isSafeInteger(audit.discrepancyId) || audit.discrepancyId <= 0) {\n  throw new Error('dispute.audit with discrepancyId is required')\n}\nif (audit.discrepancyStatus !== 'open') throw new Error('dispute discrepancy must be open')\nconst expected = decimalCents(audit.expectedAmount, 'expectedAmount')\nconst actual = decimalCents(audit.actualAmount, 'actualAmount')\nconst difference = decimalCents(audit.difference, 'difference')\nconst threshold = decimalCents(audit.threshold, 'threshold')\nif (expected <= actual || expected - actual !== difference || difference <= threshold) {\n  throw new Error('dispute does not meet the recorded underpayment threshold')\n}\n\nconst staticData = $getWorkflowStaticData('global')\nif (!staticData.sentReceipts || typeof staticData.sentReceipts !== 'object') staticData.sentReceipts = {}\nconst existing = staticData.sentReceipts[idempotencyKey]\nif (existing) return [{ json: Object.assign({}, existing, { idempotentReplay: true }) }]\nreturn [{ json: { idempotencyKey, disputeId, recipient, subject, message, idempotentReplay: false } }]"
+      },
+      "id": "rgm-validate-dispute",
+      "name": "Validate Automatic Dispute",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "already-sent",
+              "leftValue": "={{ $json.idempotentReplay }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "rgm-already-sent",
+      "name": "Already Sent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.recipient }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "text",
+        "message": "={{ $json.message }}",
+        "options": {}
+      },
+      "id": "rgm-gmail-send",
+      "name": "Gmail - Send Automatic Dispute",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        120
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail account"
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const validated = $('Validate Automatic Dispute').first().json\nconst gmail = $input.first().json\nconst messageId = typeof gmail.id === 'string' && gmail.id.trim() ? gmail.id.trim() : null\nconst receipt = {\n  success: Boolean(messageId),\n  deliveryStatus: messageId ? 'sent' : 'send_uncertain',\n  idempotencyKey: validated.idempotencyKey,\n  disputeId: validated.disputeId,\n  recipient: validated.recipient,\n  subject: validated.subject,\n  messageId,\n  threadId: typeof gmail.threadId === 'string' ? gmail.threadId : null,\n  provider: 'gmail',\n  sentAt: messageId ? new Date().toISOString() : null,\n}\nconst staticData = $getWorkflowStaticData('global')\nif (!staticData.sentReceipts || typeof staticData.sentReceipts !== 'object') staticData.sentReceipts = {}\nstaticData.sentReceipts[receipt.idempotencyKey] = receipt\nreturn [{ json: receipt }]"
+      },
+      "id": "rgm-send-receipt",
+      "name": "Build Send Receipt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $('Build Send Receipt').first().json }}",
+        "options": {}
+      },
+      "id": "rgm-respond-sent",
+      "name": "Respond - Dispute Sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "id": "rgm-send-failure",
+      "name": "Build Safe Send Failure Receipt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        320
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const validated = $('Validate Automatic Dispute').first().json || {}\nconst receipt = {\n  success: false,\n  deliveryStatus: 'send_uncertain',\n  idempotencyKey: validated.idempotencyKey || null,\n  disputeId: validated.disputeId || null,\n  error: 'Gmail delivery could not be confirmed; automatic retry is blocked',\n}\nconst staticData = $getWorkflowStaticData('global')\nif (!staticData.sentReceipts || typeof staticData.sentReceipts !== 'object') staticData.sentReceipts = {}\nif (receipt.idempotencyKey) staticData.sentReceipts[receipt.idempotencyKey] = receipt\nreturn [{ json: receipt }]"
+      }
+    },
+    {
+      "id": "rgm-respond-failed",
+      "name": "Respond - Dispute Send Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        320
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{$json}}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "rgm-wait",
+      "name": "Wait - 1 Minute",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 1,
+        "unit": "minutes"
+      }
+    },
+    {
+      "id": "rgm-thread",
+      "name": "Gmail - Get Sent Thread for Reply Check",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        960,
+        120
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail account"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "thread",
+        "operation": "get",
+        "threadId": "={{$('Build Send Receipt').first().json.threadId}}",
+        "simple": false,
+        "options": {
+          "returnOnlyMessages": true
+        }
+      }
+    },
+    {
+      "id": "rgm-reply-check",
+      "name": "Check Reply in Sent Thread",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        120
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const thread=$input.first().json||{}, sent=$('Build Send Receipt').first().json||{}, dispute=$('Validate Automatic Dispute').first().json||{}, messages=Array.isArray(thread.messages)?thread.messages:[]; if(!sent.threadId||!messages.length)return [{json:{replyStatus:'review_required',reason:'Gmail thread response did not contain messages'}}]; const from=m=>{const hs=m.payload?.headers||m.headers||[];if(Array.isArray(hs)){const h=hs.find(x=>String(x.name||'').toLowerCase()==='from');if(h)return String(h.value||'')}return String(m.from||'')}; const sentAt=Date.parse(sent.sentAt||'')||0; let unknown=false; const found=messages.some(m=>{if(String(m.id||'')===String(sent.messageId||''))return false;const sender=from(m).toLowerCase(),at=Number(m.internalDate||0);if(!sender||!at){unknown=true;return false}return sender.includes(String(dispute.recipient||'').toLowerCase())&&at>=Math.max(0,sentAt-5000)});return [{json:{replyStatus:found?'received':unknown?'review_required':'no_reply',disputeId:sent.disputeId,threadId:sent.threadId,messageCount:messages.length,checkedAt:new Date().toISOString(),reason:found?'Recipient reply found':unknown?'Thread messages could not be safely classified':'No reply in thread at check time'}}];"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "rgm-reply-if",
+      "name": "Reply Received?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1440,
+        120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rgm-reply-if-condition",
+              "leftValue": "={{$json.replyStatus}}",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "singleValue": true
+              },
+              "rightValue": "received"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "rgm-no-reply-if",
+      "name": "Confirmed No Reply?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1680,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rgm-no-reply-if-condition",
+              "leftValue": "={{$json.replyStatus}}",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "singleValue": true
+              },
+              "rightValue": "no_reply"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "rgm-escalation-approval",
+      "name": "Gmail - Request Escalation Approval",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1920,
+        360
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail account"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "sendTo": "={{$env.ROYALTYGUARD_ESCALATION_APPROVER_EMAIL}}",
+        "subject": "={{'Approval required: escalation for '+$('Validate Automatic Dispute').first().json.subject}}",
+        "message": "={{'The linked Gmail thread had no reply when checked one minute after sending. Review before escalation.\\n\\nDispute ID: '+$('Validate Automatic Dispute').first().json.disputeId+'\\nRecipient: '+$('Validate Automatic Dispute').first().json.recipient+'\\nSubject: '+$('Validate Automatic Dispute').first().json.subject}}",
+        "responseType": "approval",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "rgm-approval-check",
+      "name": "Validate Escalation Approval",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        360
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const x=$input.first().json||{},d=x.data&&typeof x.data==='object'?x.data:x,approved=d.approved===true||d.approved==='true';return [{json:{escalationApproved:approved,approvalStatus:approved?'approved':'not_approved'}}];"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "rgm-escalation-if",
+      "name": "Escalation Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2400,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rgm-escalation-if-condition",
+              "leftValue": "={{$json.escalationApproved}}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "rgm-send-escalation",
+      "name": "Gmail - Send Approved Escalation",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2640,
+        300
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail account"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{$('Validate Automatic Dispute').first().json.recipient}}",
+        "subject": "={{'Escalation: '+$('Validate Automatic Dispute').first().json.subject}}",
+        "emailType": "text",
+        "message": "={{'Following up on our dispute message. The linked thread contained no reply when checked one minute after sending. Please review the discrepancy and advise.\\n\\nOriginal message: '+$('Validate Automatic Dispute').first().json.message}}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "rgm-final-followup",
+      "name": "Build Final Follow-up Audit Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const sent=$('Build Send Receipt').first().json||{},d=$('Validate Automatic Dispute').first().json||{},reply=$('Check Reply in Sent Thread').first().json||{},approval=$('Validate Escalation Approval').first().json||{},mail=$input.first().json||{};return [{json:{status:'follow_up_complete',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:sent.disputeId,label:'potential_discrepancy_for_review',platform:'not included in approved-send API payload'}],draftStatus:'generated_by_backend',emailStatus:'sent',emailMessageId:sent.messageId,threadId:sent.threadId,replyStatus:reply.replyStatus,replyCheckedAt:reply.checkedAt||null,escalationApprovalStatus:approval.approvalStatus,escalationEmailStatus:mail.id?'sent_after_approval':'send_status_requires_review',recipient:d.recipient,errors:[]}}];"
+      }
+    },
+    {
+      "id": "rgm-reply-summary",
+      "name": "Build Reply Received Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const r=$('Check Reply in Sent Thread').first().json||{},s=$('Build Send Receipt').first().json||{};return [{json:{status:'follow_up_complete',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:s.disputeId,label:'potential_discrepancy_for_review'}],draftStatus:'generated_by_backend',emailStatus:'sent',replyStatus:r.replyStatus,replyCheckedAt:r.checkedAt||null,escalationApprovalStatus:'not_required_reply_received',escalationEmailStatus:'not_sent',errors:[]}}];"
+      }
+    },
+    {
+      "id": "rgm-review-summary",
+      "name": "Build Reply Review Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        120
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const r=$('Check Reply in Sent Thread').first().json||{},s=$('Build Send Receipt').first().json||{};return [{json:{status:'manual_review_required',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:s.disputeId,label:'potential_discrepancy_for_review'}],draftStatus:'generated_by_backend',emailStatus:'sent',replyStatus:r.replyStatus||'review_required',escalationApprovalStatus:'not_requested_uncertain_reply_check',escalationEmailStatus:'not_sent',errors:[{message:r.reason||'Reply status is uncertain'}]}}];"
+      }
+    },
+    {
+      "id": "rgm-declined-summary",
+      "name": "Build Escalation Declined Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        480
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const a=$('Validate Escalation Approval').first().json||{},r=$('Check Reply in Sent Thread').first().json||{},s=$('Build Send Receipt').first().json||{};return [{json:{status:'follow_up_complete',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:s.disputeId,label:'potential_discrepancy_for_review'}],draftStatus:'generated_by_backend',emailStatus:'sent',replyStatus:r.replyStatus,escalationApprovalStatus:a.approvalStatus,escalationEmailStatus:'not_sent',errors:[]}}];"
+      }
+    },
+    {
+      "id": "rgm-reply-error",
+      "name": "Build Reply Check Error Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        480
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const e=$input.first().json?.error,s=$('Build Send Receipt').first().json||{};return [{json:{status:'reply_check_failed_review_required',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:s.disputeId,label:'potential_discrepancy_for_review'}],draftStatus:'generated_by_backend',emailStatus:'sent',replyStatus:'check_failed_not_assumed_no_reply',escalationApprovalStatus:'not_requested',escalationEmailStatus:'not_sent',errors:[{message:String(e?.message||'Gmail reply check failed').slice(0,300)}]}}];"
+      }
+    },
+    {
+      "id": "rgm-approval-error",
+      "name": "Build Escalation Approval Error Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        600
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const e=$input.first().json?.error,s=$('Build Send Receipt').first().json||{};return [{json:{status:'escalation_approval_failed_review_required',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:s.disputeId,label:'potential_discrepancy_for_review'}],draftStatus:'generated_by_backend',emailStatus:'sent',replyStatus:'no_reply_at_one_minute_check',escalationApprovalStatus:'approval_step_failed',escalationEmailStatus:'not_sent',errors:[{message:String(e?.message||'Approval failed').slice(0,300)}]}}];"
+      }
+    },
+    {
+      "id": "rgm-escalation-error",
+      "name": "Build Escalation Send Error Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        600
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const e=$input.first().json?.error,s=$('Build Send Receipt').first().json||{};return [{json:{status:'escalation_send_failed_review_required',platform:null,processedRecords:null,potentialDiscrepancies:[{disputeId:s.disputeId,label:'potential_discrepancy_for_review'}],draftStatus:'generated_by_backend',emailStatus:'sent',replyStatus:'no_reply_at_one_minute_check',escalationApprovalStatus:'approved',escalationEmailStatus:'send_failed',errors:[{message:String(e?.message||'Escalation send failed').slice(0,300)}]}}];"
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent($json.id)}}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,parents"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "royaltyguard-processing-drive-file-metadata",
+      "name": "Fetch Google Drive File Metadata",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1040,
+        -240
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "name": "Google Drive OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const items = $input.all();\nif (!items.length) throw new Error('Google Drive file metadata is missing');\nreturn items.map((item) => {\n  const parents = item.json.parents;\n  if (!Array.isArray(parents) || parents.length !== 1 || typeof parents[0] !== 'string' || !parents[0].trim()) {\n    throw new Error('Google Drive file must have exactly one parent folder ID');\n  }\n  return { json: { ...item.json, parentFolderId: parents[0].trim() } };\n});"
+      },
+      "id": "royaltyguard-processing-resolve-drive-parent-folder",
+      "name": "Resolve Google Drive Parent Folder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -820,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/dispute-send-receipt' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "royaltyguard-dispute-send-persist-receipt",
+      "name": "Persist Gmail Receipt to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        360,
+        280
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    }
+  ],
+  "connections": {
+    "Fetch Google Drive File Metadata": {
+      "main": [
+        [
+          {
+            "node": "Resolve Google Drive Parent Folder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Google Drive Parent Folder": {
+      "main": [
+        [
+          {
+            "node": "Get / Download Statement File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Drive Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch Google Drive File Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get / Download Statement File": {
+      "main": [
+        [
+          {
+            "node": "Prepare Statement Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Statement Metadata": {
+      "main": [
+        [
+          {
+            "node": "Validate File, Platform, and Period",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate File, Platform, and Period": {
+      "main": [
+        [
+          {
+            "node": "Supported File and Metadata?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supported File and Metadata?": {
+      "main": [
+        [
+          {
+            "node": "CSV File?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CSV File?": {
+      "main": [
+        [
+          {
+            "node": "Extract CSV",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Extract PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract CSV": {
+      "main": [
+        [
+          {
+            "node": "AI - Normalize Statement (Information Extractor)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PDF": {
+      "main": [
+        [
+          {
+            "node": "AI - Normalize Statement (Information Extractor)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI - Normalize Statement (Information Extractor)": {
+      "main": [
+        [
+          {
+            "node": "Validate AI Output and Normalize Rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Chat Model - Configure Credential": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI - Normalize Statement (Information Extractor)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate AI Output and Normalize Rows": {
+      "main": [
+        [
+          {
+            "node": "Normalized Data Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalized Data Valid?": {
+      "main": [
+        [
+          {
+            "node": "HTTP - Submit Statement / Rows to Backend",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP - Submit Statement / Rows to Backend": {
+      "main": [
+        [
+          {
+            "node": "Expand Rows For Rate Retrieval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand Rows For Rate Retrieval": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request - Get Royalty Rate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request - Get Royalty Rate": {
+      "main": [
+        [
+          {
+            "node": "Resolve Backend or Synthetic Demo Rate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Backend or Synthetic Demo Rate": {
+      "main": [
+        [
+          {
+            "node": "Code - Calculate Expected Payout",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Calculate Expected Payout": {
+      "main": [
+        [
+          {
+            "node": "IF - Above Threshold?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF - Above Threshold?": {
+      "main": [
+        [
+          {
+            "node": "Discrepancy Detected",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Discrepancy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discrepancy Detected": {
+      "main": [
+        [
+          {
+            "node": "Code - Package Audit Persistence Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Discrepancy": {
+      "main": [
+        [
+          {
+            "node": "Code - Package Audit Persistence Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Package Audit Persistence Payload": {
+      "main": [
+        [
+          {
+            "node": "HTTP - Persist Audit Results to Backend",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP - Persist Audit Results to Backend": {
+      "main": [
+        [
+          {
+            "node": "Audit Result Persisted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Workflow Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Result Persisted": {
+      "main": [
+        [
+          {
+            "node": "Build Final Audit Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already Sent?": {
+      "main": [
+        [
+          {
+            "node": "Persist Gmail Receipt to Backend",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail - Send Automatic Dispute",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Safe Send Failure Receipt": {
+      "main": [
+        [
+          {
+            "node": "Respond - Dispute Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Send Receipt": {
+      "main": [
+        [
+          {
+            "node": "Persist Gmail Receipt to Backend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait - 1 Minute": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Get Sent Thread for Reply Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Get Sent Thread for Reply Check": {
+      "main": [
+        [
+          {
+            "node": "Check Reply in Sent Thread",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Reply Check Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Reply in Sent Thread": {
+      "main": [
+        [
+          {
+            "node": "Reply Received?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Reply Check Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply Received?": {
+      "main": [
+        [
+          {
+            "node": "Build Reply Received Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Confirmed No Reply?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmed No Reply?": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Request Escalation Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Reply Review Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Request Escalation Approval": {
+      "main": [
+        [
+          {
+            "node": "Validate Escalation Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Escalation Approval Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Escalation Approval": {
+      "main": [
+        [
+          {
+            "node": "Escalation Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Escalation Approval Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalation Approved?": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Send Approved Escalation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Escalation Declined Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Send Approved Escalation": {
+      "main": [
+        [
+          {
+            "node": "Build Final Follow-up Audit Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Escalation Send Error Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Backend Automatic Dispute": {
+      "main": [
+        [
+          {
+            "node": "Validate Automatic Dispute",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Automatic Dispute": {
+      "main": [
+        [
+          {
+            "node": "Already Sent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Send Automatic Dispute": {
+      "main": [
+        [
+          {
+            "node": "Build Send Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Safe Send Failure Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist Gmail Receipt to Backend": {
+      "main": [
+        [
+          {
+            "node": "Respond - Dispute Sent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Wait - 1 Minute",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [],
+  "pinData": {}
+}

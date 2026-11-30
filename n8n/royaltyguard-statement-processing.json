@@ -357,7 +357,7 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ { success: true, idempotencyKey: $('Webhook - Approved Dispute Send').first().json.body.idempotencyKey, disputeId: $('Webhook - Approved Dispute Send').first().json.body.dispute.id, recipient: $('Webhook - Approved Dispute Send').first().json.body.dispute.recipient, subject: $('Webhook - Approved Dispute Send').first().json.body.dispute.subject, messageId: $json.id || null, threadId: $json.threadId || null, provider: 'gmail', sentAt: $now.toISO() } }}",
+        "responseBody": "={{ $('Build Send Receipt').first().json }}",
         "options": {}
       },
       "id": "45f762be-b0f9-4020-aa47-76a10a7404ce",
@@ -421,6 +421,49 @@
         864,
         -48
       ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const hook = $('Webhook - Approved Dispute Send').first().json.body\nconst gmail = $input.first().json || {}\nconst messageId = typeof gmail.id === 'string' && gmail.id.trim() ? gmail.id.trim() : null\nreturn [{ json: { success: Boolean(messageId), deliveryStatus: messageId ? 'sent' : 'send_uncertain', idempotencyKey: hook.idempotencyKey, disputeId: hook.dispute.id, recipient: hook.dispute.recipient, subject: hook.dispute.subject, messageId, threadId: typeof gmail.threadId === 'string' ? gmail.threadId : null, provider: 'gmail', sentAt: messageId ? new Date().toISOString() : null } }]"
+      },
+      "id": "royaltyguard-legacy-build-dispute-send-receipt",
+      "name": "Build Send Receipt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/dispute-send-receipt' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "royaltyguard-legacy-persist-dispute-receipt",
+      "name": "Persist Gmail Receipt to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        128
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
     }
   ],
   "pinData": {},
@@ -579,7 +622,7 @@
       "main": [
         [
           {
-            "node": "Respond - Send Receipt",
+            "node": "Build Send Receipt",
             "type": "main",
             "index": 0
           }
@@ -613,6 +656,28 @@
         [
           {
             "node": "Final Audit Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Send Receipt": {
+      "main": [
+        [
+          {
+            "node": "Persist Gmail Receipt to Backend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist Gmail Receipt to Backend": {
+      "main": [
+        [
+          {
+            "node": "Respond - Send Receipt",
             "type": "main",
             "index": 0
           }

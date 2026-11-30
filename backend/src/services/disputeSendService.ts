@@ -168,6 +168,23 @@ function responseDeliveryIsUncertain(payload: unknown): boolean {
   return isPlainObject(payload) && payload.deliveryStatus === 'send_uncertain'
 }
 
+function responseConfirmsSafePreSendFailure(
+  payload: unknown,
+  expectedDisputeId: number,
+  expectedIdempotencyKey: string,
+): boolean {
+  return (
+    isPlainObject(payload) &&
+    payload.success === false &&
+    payload.provider === 'gmail' &&
+    payload.deliveryStatus === 'send_failed' &&
+    payload.safeToRetry === true &&
+    payload.disputeId === expectedDisputeId &&
+    payload.idempotencyKey === expectedIdempotencyKey &&
+    (payload.messageId === undefined || payload.messageId === null)
+  )
+}
+
 export function parseSuccessfulSendReceipt(
   payload: unknown,
   expectedDisputeId: number,
@@ -239,7 +256,9 @@ export async function sendDisputeAutomatically(
     logDelivery(dependencies, { event: 'delivery_skipped', disputeId, reason: 'invalid_webhook_url' })
     return { kind: 'not_configured' }
   }
-  if (dispute.status !== 'draft') {
+  const safelyRetryableFailure =
+    dispute.status === 'send_failed' && !dispute.sendAttemptedAt
+  if (dispute.status !== 'draft' && !safelyRetryableFailure) {
     logDelivery(dependencies, { event: 'delivery_skipped', disputeId, reason: 'not_draft' })
     return { kind: 'not_draft' }
   }
@@ -284,8 +303,7 @@ export async function sendDisputeAutomatically(
       durationMs: Date.now() - startedAt,
       errorName: error instanceof Error ? error.name : 'NonError',
     })
-    await dependencies.markUncertain(disputeId, userId)
-    return { kind: 'send_uncertain' }
+    return markUncertainAndCheckReceipt(dependencies, disputeId, userId)
   }
 
   const receipt: unknown = await response.json().catch(() => null)
@@ -294,6 +312,21 @@ export async function sendDisputeAutomatically(
     ? parseSuccessfulSendReceipt(receipt, dispute.id, payload.idempotencyKey)
     : null
   if (!successfulReceipt) {
+    if (
+      response.status < 500 &&
+      responseConfirmsSafePreSendFailure(receipt, dispute.id, payload.idempotencyKey)
+    ) {
+      logDelivery(dependencies, {
+        event: 'response_rejected',
+        disputeId,
+        httpStatus: response.status,
+        durationMs: Date.now() - startedAt,
+        reason: 'confirmed_pre_send_failure',
+      })
+      await dependencies.release(disputeId, userId)
+      return { kind: 'send_failed' }
+    }
+
     const reason = responseDeliveryIsUncertain(receipt)
       ? 'upstream_send_uncertain'
       : response.ok
@@ -306,13 +339,7 @@ export async function sendDisputeAutomatically(
       durationMs: Date.now() - startedAt,
       reason,
     })
-    if (response.status >= 500 || responseDeliveryIsUncertain(receipt) || response.ok) {
-      await dependencies.markUncertain(disputeId, userId)
-      return { kind: 'send_uncertain' }
-    }
-
-    await dependencies.release(disputeId, userId)
-    return { kind: 'send_failed' }
+    return markUncertainAndCheckReceipt(dependencies, disputeId, userId)
   }
 
   const sentDispute = await dependencies.markSent(disputeId, userId, successfulReceipt)
@@ -333,6 +360,27 @@ export async function sendDisputeAutomatically(
     durationMs: Date.now() - startedAt,
     reason: 'could_not_persist_receipt',
   })
+  return markUncertainAndCheckReceipt(dependencies, disputeId, userId)
+}
+
+async function markUncertainAndCheckReceipt(
+  dependencies: DisputeSendDependencies,
+  disputeId: number,
+  userId: number,
+): Promise<DisputeSendOutcome> {
   await dependencies.markUncertain(disputeId, userId)
+  const dispute = await dependencies.getDispute(disputeId, userId)
+  const receipt =
+    dispute?.sendReceipt &&
+    parseSuccessfulSendReceipt(
+      dispute.sendReceipt,
+      disputeId,
+      `dispute-${disputeId}`,
+    )
+
+  if (dispute?.status === 'sent' && receipt && dispute.providerMessageId === receipt.messageId) {
+    return { kind: 'sent', dispute }
+  }
+
   return { kind: 'send_uncertain' }
 }

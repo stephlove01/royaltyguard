@@ -5,12 +5,14 @@ import {
   createDisputeDraft,
   getDispute,
   listDisputes,
+  resolveUncertainDisputeDelivery,
   sendDispute,
   updateDispute,
   validateCreateDispute,
   validateCreateDisputeDraft,
   validateDisputeId,
   validateDisputeQuery,
+  validateManualDeliveryConfirmation,
   validateUpdateDispute,
 } from '../controllers/disputesController'
 
@@ -45,6 +47,14 @@ disputesRoutes.post(
   authenticateToken,
   validateDisputeId,
   sendDispute,
+)
+
+disputesRoutes.post(
+  '/:id/confirm-delivery',
+  authenticateToken,
+  validateDisputeId,
+  validateManualDeliveryConfirmation,
+  resolveUncertainDisputeDelivery,
 )
 
 export default disputesRoutes

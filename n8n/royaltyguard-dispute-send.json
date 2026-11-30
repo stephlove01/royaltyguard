@@ -4,7 +4,7 @@
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "royaltyguard-dispute-send",
+        "path": "royaltyguard-multiplatform-approved-send",
         "responseMode": "responseNode",
         "options": {}
       },
@@ -89,11 +89,11 @@
         }
       },
       "retryOnFail": false,
-      "onError": "stopWorkflow"
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
-        "jsCode": "const validated = $('Validate Automatic Dispute').first().json\nconst gmail = $input.first().json\nconst messageId = typeof gmail.id === 'string' && gmail.id.trim() ? gmail.id.trim() : null\nconst receipt = {\n  success: Boolean(messageId),\n  deliveryStatus: messageId ? 'sent' : 'send_uncertain',\n  idempotencyKey: validated.idempotencyKey,\n  disputeId: validated.disputeId,\n  recipient: validated.recipient,\n  subject: validated.subject,\n  messageId,\n  threadId: typeof gmail.threadId === 'string' ? gmail.threadId : null,\n  provider: 'gmail',\n  sentAt: messageId ? new Date().toISOString() : null,\n}\nconst staticData = $getWorkflowStaticData('global')\nif (!staticData.sentReceipts || typeof staticData.sentReceipts !== 'object') staticData.sentReceipts = {}\nstaticData.sentReceipts[receipt.idempotencyKey] = receipt\nreturn [{ json: receipt }]"
+        "jsCode": "const validated = $('Validate Automatic Dispute').first().json\nconst gmail = $input.first().json\nconst messageId = typeof gmail.id === 'string' && gmail.id.trim() ? gmail.id.trim() : null\nconst receipt = {\n  success: Boolean(messageId),\n  deliveryStatus: messageId ? 'sent' : 'send_uncertain',\n  idempotencyKey: validated.idempotencyKey,\n  disputeId: validated.disputeId,\n  recipient: validated.recipient,\n  subject: validated.subject,\n  messageId,\n  threadId: typeof gmail.threadId === 'string' ? gmail.threadId : null,\n  provider: 'gmail',\n  sentAt: messageId ? new Date().toISOString() : null,\n}\nif (messageId) {\n  const staticData = $getWorkflowStaticData('global')\n  if (!staticData.sentReceipts || typeof staticData.sentReceipts !== 'object') staticData.sentReceipts = {}\n  staticData.sentReceipts[receipt.idempotencyKey] = receipt\n}\nreturn [{ json: receipt }]"
       },
       "id": "royaltyguard-dispute-send-receipt",
       "name": "Build Send Receipt",
@@ -106,8 +106,55 @@
     },
     {
       "parameters": {
+        "jsCode": "const validated = $('Validate Automatic Dispute').first().json\nconst item = $input.first().json\nconst error = item.error && typeof item.error === 'object' ? item.error : item\nconst candidates = [error.httpCode, error.statusCode, error.status, error.response && error.response.status, item.httpCode, item.statusCode]\nconst status = candidates.map(Number).find((value) => Number.isInteger(value) && value >= 400 && value <= 599)\nconst safeToRetry = [400, 401, 403, 404, 422, 429].includes(status)\nreturn [{ json: {\n  success: false,\n  provider: 'gmail',\n  deliveryStatus: safeToRetry ? 'send_failed' : 'send_uncertain',\n  safeToRetry,\n  disputeId: validated.disputeId,\n  idempotencyKey: validated.idempotencyKey,\n  messageId: null,\n  errorCode: status ? 'gmail_http_' + status : 'gmail_delivery_unconfirmed',\n} }]"
+      },
+      "id": "royaltyguard-dispute-send-classify-gmail-failure",
+      "name": "Classify Gmail Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "gmail-message-id-present",
+              "leftValue": "={{ Boolean($json.messageId) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "royaltyguard-dispute-send-has-message-id",
+      "name": "Gmail Message ID Present?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        120
+      ]
+    },
+    {
+      "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ $json }}",
+        "responseBody": "={{ $('Build Send Receipt').first().json }}",
         "options": {}
       },
       "id": "royaltyguard-dispute-send-respond",
@@ -118,6 +165,85 @@
         480,
         0
       ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "royaltyguard-dispute-send-uncertain-respond",
+      "name": "Respond - Uncertain Gmail Receipt",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": "={{ $json.safeToRetry ? 400 : 502 }}"
+        }
+      },
+      "id": "royaltyguard-dispute-send-gmail-failure-respond",
+      "name": "Respond - Gmail Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "royaltyguard-dispute-send-replay-respond",
+      "name": "Respond - Idempotent Replay",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.ROYALTYGUARD_BACKEND_URL || 'http://localhost:5000') + '/api/webhooks/n8n/dispute-send-receipt' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "royaltyguard-dispute-send-persist-receipt",
+      "name": "Persist Gmail Receipt to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        360,
+        280
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
     }
   ],
   "connections": {
@@ -125,7 +251,7 @@
       "main": [
         [
           {
-            "node": "Respond - Dispute Sent",
+            "node": "Respond - Idempotent Replay",
             "type": "main",
             "index": 0
           }
@@ -143,7 +269,7 @@
       "main": [
         [
           {
-            "node": "Respond - Dispute Sent",
+            "node": "Gmail Message ID Present?",
             "type": "main",
             "index": 0
           }
@@ -177,6 +303,53 @@
         [
           {
             "node": "Build Send Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Gmail Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Gmail Failure": {
+      "main": [
+        [
+          {
+            "node": "Respond - Gmail Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail Message ID Present?": {
+      "main": [
+        [
+          {
+            "node": "Persist Gmail Receipt to Backend",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Uncertain Gmail Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist Gmail Receipt to Backend": {
+      "main": [
+        [
+          {
+            "node": "Respond - Dispute Sent",
             "type": "main",
             "index": 0
           }

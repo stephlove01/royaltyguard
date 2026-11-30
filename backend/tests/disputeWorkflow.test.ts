@@ -15,6 +15,7 @@ type WorkflowDefinition = {
     retryOnFail?: boolean
     maxTries?: number
   }>
+  connections: Record<string, { main?: Array<Array<{ node: string }>> }>
 }
 
 const sendWorkflow = JSON.parse(
@@ -23,6 +24,15 @@ const sendWorkflow = JSON.parse(
 
 const draftWorkflow = JSON.parse(
   readFileSync(resolve(__dirname, '../../n8n/royaltyguard-dispute-draft.json'), 'utf8'),
+) as WorkflowDefinition
+const completeWorkflow = JSON.parse(
+  readFileSync(resolve(__dirname, '../../n8n/royaltyguard-complete-demo.json'), 'utf8'),
+) as WorkflowDefinition
+const multiPlatformWorkflow = JSON.parse(
+  readFileSync(resolve(__dirname, '../../n8n/royaltyguard-multiplatform-audit-dispute.json'), 'utf8'),
+) as WorkflowDefinition
+const statementProcessingWorkflow = JSON.parse(
+  readFileSync(resolve(__dirname, '../../n8n/royaltyguard-statement-processing.json'), 'utf8'),
 ) as WorkflowDefinition
 
 function findNode(workflow: WorkflowDefinition, name: string) {
@@ -33,6 +43,58 @@ function findNode(workflow: WorkflowDefinition, name: string) {
 
 const sendValidateCode = findNode(sendWorkflow, 'Validate Automatic Dispute').parameters.jsCode as string
 const sendReceiptCode = findNode(sendWorkflow, 'Build Send Receipt').parameters.jsCode as string
+const classifyGmailFailureCode = findNode(sendWorkflow, 'Classify Gmail Failure').parameters.jsCode as string
+
+test('persists Gmail receipts to the backend before responding in delivery workflows', () => {
+  for (const workflow of [sendWorkflow, completeWorkflow, multiPlatformWorkflow]) {
+    const webhook = workflow.nodes.find((node) => node.name.includes('Automatic Dispute'))
+    assert.ok(webhook, `${workflow.name} is missing the automatic dispute webhook`)
+    assert.equal(
+      (webhook.parameters as Record<string, unknown>).path,
+      'royaltyguard-multiplatform-approved-send',
+    )
+    const callback = findNode(workflow, 'Persist Gmail Receipt to Backend')
+    assert.equal(callback.type, 'n8n-nodes-base.httpRequest')
+    assert.equal(callback.retryOnFail, true)
+    assert.equal(callback.maxTries, 3)
+    assert.match(String(callback.parameters.url), /dispute-send-receipt/)
+    assert.match(JSON.stringify(callback.parameters.headerParameters), /N8N_WEBHOOK_SECRET/)
+    assert.deepEqual(
+      workflow.connections['Build Send Receipt']?.main?.[0]?.[0]?.node,
+      workflow === sendWorkflow ? 'Gmail Message ID Present?' : 'Persist Gmail Receipt to Backend',
+    )
+    assert.deepEqual(
+      workflow.connections['Persist Gmail Receipt to Backend']?.main?.[0]?.[0]?.node,
+      workflow.nodes.find((node) => node.name.startsWith('Respond -'))?.name,
+    )
+  }
+
+  assert.equal(
+    sendWorkflow.connections['Already Sent?']?.main?.[0]?.[0]?.node,
+    'Respond - Idempotent Replay',
+  )
+  const replayResponse = findNode(sendWorkflow, 'Respond - Idempotent Replay')
+  assert.equal(replayResponse.parameters.responseBody, '={{ $json }}')
+  assert.notEqual(
+    sendWorkflow.connections['Already Sent?']?.main?.[0]?.[0]?.node,
+    'Gmail - Send Automatic Dispute',
+  )
+
+  const legacyWebhook = findNode(
+    statementProcessingWorkflow,
+    'Webhook - Approved Dispute Send',
+  )
+  assert.equal(legacyWebhook.parameters.authentication, 'headerAuth')
+  assert.equal(
+    statementProcessingWorkflow.connections['Gmail - Dispute']?.main?.[0]?.[0]?.node,
+    'Build Send Receipt',
+  )
+  assert.equal(
+    statementProcessingWorkflow.connections['Persist Gmail Receipt to Backend']?.main?.[0]?.[0]?.node,
+    'Respond - Send Receipt',
+  )
+  assert.equal(findNode(statementProcessingWorkflow, 'Persist Gmail Receipt to Backend').retryOnFail, true)
+})
 
 function sendRequest(overrides: {
   body?: Record<string, unknown>
@@ -114,6 +176,11 @@ test('send workflow validates automatic delivery and disables Gmail retries', ()
   assert.equal(gmail.parameters.message, '={{ $json.message }}')
   assert.equal(gmail.retryOnFail, false)
   assert.equal(gmail.maxTries, undefined)
+  assert.equal(gmail.onError, 'continueErrorOutput')
+  assert.equal(
+    sendWorkflow.connections['Gmail - Send Automatic Dispute']?.main?.[1]?.[0]?.node,
+    'Classify Gmail Failure',
+  )
   assert.equal(findNode(sendWorkflow, 'Validate Automatic Dispute').parameters.jsCode.includes('expected - actual !== difference'), true)
 
   const serialized = JSON.stringify(sendWorkflow)
@@ -122,6 +189,57 @@ test('send workflow validates automatic delivery and disables Gmail retries', ()
   // The dispute workflow must never call the audit workflow endpoints.
   assert.ok(!serialized.includes('/api/webhooks/n8n/audit-results'))
   assert.ok(!serialized.includes('/api/webhooks/n8n/statements'))
+})
+
+test('records only a message ID receipt and returns explicit Gmail failure outcomes', () => {
+  const hasMessageId = findNode(sendWorkflow, 'Gmail Message ID Present?')
+  assert.equal(
+    sendWorkflow.connections['Gmail Message ID Present?']?.main?.[0]?.[0]?.node,
+    'Persist Gmail Receipt to Backend',
+  )
+  assert.equal(
+    sendWorkflow.connections['Gmail Message ID Present?']?.main?.[1]?.[0]?.node,
+    'Respond - Uncertain Gmail Receipt',
+  )
+  assert.equal(hasMessageId.type, 'n8n-nodes-base.if')
+
+  const failureResponse = findNode(sendWorkflow, 'Respond - Gmail Failure')
+  assert.equal(
+    sendWorkflow.connections['Classify Gmail Failure']?.main?.[0]?.[0]?.node,
+    'Respond - Gmail Failure',
+  )
+  assert.equal(
+    (failureResponse.parameters.options as Record<string, unknown>).responseCode,
+    '={{ $json.safeToRetry ? 400 : 502 }}',
+  )
+})
+
+test('classifies only definite Gmail client rejections as safe to retry', () => {
+  const validate = { disputeId: 7, idempotencyKey: 'dispute-7' }
+  const lookup = (name: string) => ({
+    first: () => ({ json: name === 'Validate Automatic Dispute' ? validate : {} }),
+  })
+  const run = (status: number | undefined) => {
+    const execute = new Function('$input', '$', classifyGmailFailureCode) as (
+      input: { first: () => WorkflowItem },
+      lookupNode: (name: string) => { first: () => { json: Record<string, unknown> } },
+    ) => WorkflowItem[]
+    const error = status === undefined ? { message: 'connection lost' } : { httpCode: status }
+    return execute({ first: () => ({ json: { error } }) }, lookup)[0].json
+  }
+
+  assert.deepEqual(run(403), {
+    success: false,
+    provider: 'gmail',
+    deliveryStatus: 'send_failed',
+    safeToRetry: true,
+    disputeId: 7,
+    idempotencyKey: 'dispute-7',
+    messageId: null,
+    errorCode: 'gmail_http_403',
+  })
+  assert.equal(run(503).deliveryStatus, 'send_uncertain')
+  assert.equal(run(undefined).deliveryStatus, 'send_uncertain')
 })
 
 test('validates an eligible automatic dispute payload and preserves its idempotency key', () => {
@@ -339,7 +457,7 @@ test('stores an uncertain receipt when Gmail does not return a message ID', () =
   assert.equal(receipt.json.success, false)
   assert.equal(receipt.json.deliveryStatus, 'send_uncertain')
   assert.equal(receipt.json.messageId, null)
-  assert.equal((staticData.sentReceipts as Record<string, unknown>)['dispute-7'], receipt.json)
+  assert.equal(staticData.sentReceipts, undefined)
 })
 
 const draftValidateCode = findNode(draftWorkflow, 'Validate Draft Request').parameters.jsCode as string
